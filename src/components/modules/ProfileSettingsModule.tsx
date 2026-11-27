@@ -13,7 +13,7 @@ import {
 } from '../../lib/firebase';
 import { DataSourceReport, GeoLocation } from '../../types/env';
 import { PWAInstallButton } from '../PWAStatusUI';
-import { StatusBadge } from '../StatusBadge';
+import { formatProviderFailureTooltip, StatusBadge } from '../StatusBadge';
 import { useToast } from '../ToastProvider';
 
 interface ProfileSettingsModuleProps {
@@ -60,7 +60,7 @@ export const ProfileSettingsModule: React.FC<ProfileSettingsModuleProps> = ({
   onSelectLocation,
   onRemoveSavedLocation,
 }) => {
-  const user = auth.currentUser;
+  const user = auth?.currentUser ?? null;
   const isOnline = useOnlineStatus();
   const { showToast } = useToast();
   const [fullName, setFullName] = useState(user?.displayName || '');
@@ -85,7 +85,7 @@ export const ProfileSettingsModule: React.FC<ProfileSettingsModuleProps> = ({
   }, [currentLocation]);
 
   useEffect(() => {
-    if (!user || !user.emailVerified) return;
+    if (!user || !user.emailVerified || !db) return;
     getDoc(doc(db, 'users', user.uid))
       .then((snap) => {
         if (snap.exists()) {
@@ -100,7 +100,10 @@ export const ProfileSettingsModule: React.FC<ProfileSettingsModuleProps> = ({
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user) return;
+    if (!user || !db) {
+      setStatusMsg('You are in Guest mode. Local telemetry and location switching work fully; sign in with a verified account to save profile records to Firestore.');
+      return;
+    }
     if (!user.emailVerified) {
       setStatusMsg('Verify your email address first before saving profile records to Firestore.');
       return;
@@ -315,27 +318,63 @@ export const ProfileSettingsModule: React.FC<ProfileSettingsModuleProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {sources.map((src) => (
-                  <tr key={src.id}>
+                {sources.map((src, idx) => {
+                  const failureTooltip = formatProviderFailureTooltip(src);
+                  const openUpward = idx >= 2;
+                  return (
+                  <tr key={src.id} title={failureTooltip}>
                     <td className="py-2.5 px-3 font-medium text-slate-900">{src.name}</td>
                     <td className="py-2.5 px-3">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <StatusBadge
-                          level={
-                            src.status === 'Live'
-                              ? 'good'
-                              : src.status === 'Sample data'
-                                ? 'sample'
-                                : src.status === 'Error'
-                                  ? 'severe'
-                                  : 'moderate'
-                          }
-                          label={
-                            src.status === 'Fallback' && src.fallbackProvider
-                              ? `Fallback: ${src.fallbackProvider}`
-                              : src.status
-                          }
-                        />
+                        {failureTooltip ? (
+                          <span
+                            className="relative group inline-flex items-center cursor-help"
+                            title={failureTooltip}
+                            tabIndex={0}
+                          >
+                            <StatusBadge
+                              level={
+                                src.status === 'Live'
+                                  ? 'good'
+                                  : src.status === 'Sample data'
+                                    ? 'sample'
+                                    : src.status === 'Error'
+                                      ? 'severe'
+                                      : 'moderate'
+                              }
+                              label={
+                                src.status === 'Fallback' && src.fallbackProvider
+                                  ? `Fallback: ${src.fallbackProvider}`
+                                  : src.status
+                              }
+                            />
+                            <span
+                              role="tooltip"
+                              className={`pointer-events-none hidden group-hover:block group-focus-within:block absolute left-0 ${
+                                openUpward ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+                              } z-30 w-72 max-w-[80vw] rounded-lg bg-slate-900 px-3 py-2 text-[11px] font-normal leading-relaxed text-white shadow-lg whitespace-normal break-words`}
+                            >
+                              {failureTooltip}
+                            </span>
+                          </span>
+                        ) : (
+                          <StatusBadge
+                            level={
+                              src.status === 'Live'
+                                ? 'good'
+                                : src.status === 'Sample data'
+                                  ? 'sample'
+                                  : src.status === 'Error'
+                                    ? 'severe'
+                                    : 'moderate'
+                            }
+                            label={
+                              src.status === 'Fallback' && src.fallbackProvider
+                                ? `Fallback: ${src.fallbackProvider}`
+                                : src.status
+                            }
+                          />
+                        )}
                         {src.isCached && (
                           <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[11px] font-mono-tabular whitespace-nowrap">
                             cached · {src.cacheAgeMinutes ?? 0}m ago
@@ -357,7 +396,8 @@ export const ProfileSettingsModule: React.FC<ProfileSettingsModuleProps> = ({
                       </button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

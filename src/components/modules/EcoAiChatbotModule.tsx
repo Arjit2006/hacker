@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, Bot, Check, Copy, Download, RefreshCw, Send, Trash2 } from 'lucide-react';
+import { AlertCircle, Bot, Check, Copy, Download, RefreshCw, Send, Trash2, Cpu, MapPin } from 'lucide-react';
 import { FormattedMarkdown } from '../FormattedMarkdown';
 import { apiFetch } from '../../lib/apiFetch';
 import { auth } from '../../lib/firebase';
@@ -15,12 +15,25 @@ interface ChatMessage {
   modelLabel?: string;
   modeLabel?: string;
   sources?: string[];
+  resolvedLocations?: GeoLocation[];
   timestamp: string;
+}
+
+interface ModelItem {
+  id: string;
+  name: string;
+  label: string;
+  description: string;
+  isPaid: boolean;
+  available: boolean;
+  blockedUntil?: number;
+  requestsToday: number;
 }
 
 interface EcoAiChatbotModuleProps {
   location: GeoLocation;
   overview: OverviewPayload | null;
+  onSelectLocation?: (location: GeoLocation) => void;
 }
 
 interface ChatErrorState {
@@ -28,10 +41,15 @@ interface ChatErrorState {
   failedQuestion: string;
 }
 
-export const EcoAiChatbotModule: React.FC<EcoAiChatbotModuleProps> = ({ location, overview }) => {
+export const EcoAiChatbotModule: React.FC<EcoAiChatbotModuleProps> = ({ location, overview, onSelectLocation }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [reportingPeriod, setReportingPeriod] = useState('Last 7 days');
+  const [selectedModel, setSelectedModel] = useState<string>(() => {
+    return localStorage.getItem('ecoai_selected_model') || 'auto';
+  });
+  const [modelsList, setModelsList] = useState<ModelItem[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorState, setErrorState] = useState<ChatErrorState | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -40,14 +58,38 @@ export const EcoAiChatbotModule: React.FC<EcoAiChatbotModuleProps> = ({ location
   const cityLabel = location.city || 'Delhi';
   const suggestedChips = [
     `Current AQI in ${cityLabel}`,
-    'Is the water safe?',
-    'Top recommendations today',
-    'Explain the anomalies',
+    'How does photosynthesis work?',
+    'Ways to reduce carbon footprint at home',
+    'Is the drinking water safe?',
+    'Explain renewable energy trends',
   ];
+
+  useEffect(() => {
+    localStorage.setItem('ecoai_selected_model', selectedModel);
+  }, [selectedModel]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages, loading, errorState]);
+
+  useEffect(() => {
+    const fetchModels = async () => {
+      setLoadingModels(true);
+      try {
+        const json = await apiFetch<{ models?: ModelItem[] }>('/api/ai/models');
+        if (json.models) {
+          setModelsList(json.models);
+        }
+      } catch (err) {
+        console.error('Failed to load AI models registry', err);
+      } finally {
+        setLoadingModels(false);
+      }
+    };
+    void fetchModels();
+    const interval = setInterval(fetchModels, 30_000);
+    return () => clearInterval(interval);
+  }, []);
 
   const sendQuestion = async (q: string, options?: { isRetry?: boolean }) => {
     const clean = q.trim();
@@ -69,7 +111,7 @@ export const EcoAiChatbotModule: React.FC<EcoAiChatbotModuleProps> = ({ location
     setLoading(true);
 
     try {
-      const token = await auth.currentUser?.getIdToken().catch(() => undefined);
+      const token = await auth?.currentUser?.getIdToken().catch(() => undefined);
       const json = await apiFetch<{
         answer?: string;
         mode?: 'gemini' | 'basic_mode';
@@ -77,6 +119,7 @@ export const EcoAiChatbotModule: React.FC<EcoAiChatbotModuleProps> = ({ location
         modelLabel?: string;
         modeLabel?: string;
         groundedSources?: string[];
+        resolvedLocations?: GeoLocation[];
       }>('/api/ai/chat', {
         method: 'POST',
         headers: {
@@ -92,6 +135,7 @@ export const EcoAiChatbotModule: React.FC<EcoAiChatbotModuleProps> = ({ location
             longitude: location.longitude,
           },
           reportingPeriod,
+          selectedModel,
           wqiSnapshot: overview?.water.wqi ?? undefined,
           wmiSnapshot: overview?.waste.wmi ?? undefined,
           history: priorHistory,
@@ -113,6 +157,7 @@ export const EcoAiChatbotModule: React.FC<EcoAiChatbotModuleProps> = ({ location
           modelLabel: json.modelLabel || (json.mode === 'basic_mode' ? 'Basic mode' : 'Gemini 4 Hydrogen'),
           modeLabel: json.modeLabel,
           sources: json.groundedSources,
+          resolvedLocations: json.resolvedLocations,
           timestamp: new Date().toISOString(),
         },
       ]);
@@ -139,7 +184,7 @@ export const EcoAiChatbotModule: React.FC<EcoAiChatbotModuleProps> = ({ location
   const handleDownloadText = (msg: ChatMessage) => {
     const blob = new Blob(
       [
-        `EcoIntelligence — EcoAI Environmental Report\nLocation: ${location.name}\nPeriod: ${reportingPeriod}\nGenerated: ${msg.timestamp}\n\n${msg.text}\n`,
+        `EcoIntelligence — EcoAI Environmental Report\nLocation: ${location.name}\nPeriod: ${reportingPeriod}\nModel: ${msg.modelLabel}\nGenerated: ${msg.timestamp}\n\n${msg.text}\n`,
       ],
       { type: 'text/plain;charset=utf-8' }
     );
@@ -161,14 +206,37 @@ export const EcoAiChatbotModule: React.FC<EcoAiChatbotModuleProps> = ({ location
             <Bot className="w-5 h-5" aria-hidden="true" />
           </div>
           <div className="min-w-0">
-            <h2 className="text-sm font-bold text-slate-900">EcoAI – Environmental Intelligence Assistant</h2>
+            <h2 className="text-sm font-bold text-slate-900">EcoAI – Environmental & General AI Assistant</h2>
             <p className="text-xs text-slate-500 truncate">
-              Grounded in verified backend telemetry for <strong>{location.name}</strong>
+              Ask anything — general knowledge, science, coding, or verified metrics for <strong>{location.name}</strong>
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Model Selector Dropdown with Status Dots */}
+          <div className="relative flex items-center">
+            <Cpu className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" aria-hidden="true" />
+            <select
+              value={selectedModel}
+              onChange={(e) => setSelectedModel(e.target.value)}
+              aria-label="Select AI Model"
+              className="min-h-[44px] sm:min-h-[34px] pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#14532D]"
+            >
+              <option value="auto">Auto (Smart routing)</option>
+              {modelsList.map((m) => {
+                const isBlocked = m.blockedUntil && Date.now() < m.blockedUntil;
+                const timeStr = isBlocked ? new Date(m.blockedUntil!).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+                const statusLabel = !m.available ? ' (Unavailable)' : isBlocked ? ` (Quota reached until ${timeStr})` : ` (${m.label})`;
+                return (
+                  <option key={m.id} value={m.id} disabled={!m.available && !isBlocked}>
+                    {m.name}{statusLabel}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
           <label htmlFor="ecoai-period" className="sr-only">
             Reporting Period
           </label>
@@ -202,10 +270,10 @@ export const EcoAiChatbotModule: React.FC<EcoAiChatbotModuleProps> = ({ location
           <div className="max-w-2xl mx-auto py-8 space-y-5">
             <div className="text-center space-y-1.5">
               <p className="text-sm font-semibold text-slate-800">
-                Ask EcoAI about {cityLabel}&apos;s verified environmental readings, indices, or risks
+                Ask EcoAI anything — open-domain questions, science, advice, or live data for {cityLabel}
               </p>
-              <p className="text-xs text-slate-500">
-                EcoAI retrieves live backend measurements and exact WQI/WMI calculations before answering and never fabricates unavailable readings.
+              <p className="text-xs text-slate-500 max-w-lg mx-auto">
+                Powered by Gemini with real-time sensor telemetry, cross-sector indices, and open-domain AI capabilities.
               </p>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -226,52 +294,90 @@ export const EcoAiChatbotModule: React.FC<EcoAiChatbotModuleProps> = ({ location
           messages.map((m) => (
             <div key={m.id} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
               <div
-                className={`max-w-3xl rounded-xl p-4 text-sm space-y-2 ${
+                className={`max-w-3xl rounded-xl p-4 text-sm space-y-2.5 ${
                   m.role === 'user'
-                    ? 'bg-[#14532D] text-white'
-                    : 'bg-white border border-slate-200 text-slate-800'
+                    ? 'bg-[#14532D] text-white shadow-sm'
+                    : 'bg-white border border-slate-200 text-slate-800 shadow-sm'
                 }`}
               >
                 {m.role === 'model' && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span
-                      className={`inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap ${
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap ${
                         m.mode === 'basic_mode'
                           ? 'border-amber-200 bg-amber-50 text-amber-800'
                           : 'border-emerald-200 bg-emerald-50 text-emerald-800'
                       }`}
                     >
-                      {m.modelLabel || (m.mode === 'basic_mode' ? 'Basic mode' : 'Gemini 4 Hydrogen')}
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${m.mode === 'basic_mode' ? 'bg-amber-500' : 'bg-emerald-500'}`}
+                        aria-hidden="true"
+                      />
+                      <span>{m.modelLabel || (m.mode === 'basic_mode' ? 'Basic mode' : 'Gemini 4 Hydrogen')}</span>
                     </span>
                   </div>
                 )}
-                <div className="whitespace-pre-wrap leading-relaxed text-[13px]">
-                  <FormattedMarkdown content={m.text} />
-                </div>
-                {m.role === 'model' && (
-                  <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
-                    <span className="truncate max-w-md">
-                      Sources: {m.sources?.join(' · ') || 'Connected backend feeds'}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleCopy(m)}
-                        className="inline-flex items-center gap-1 hover:text-slate-900 min-h-[32px] px-1"
-                      >
-                        {copiedId === m.id ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>{copiedId === m.id ? 'Copied' : 'Copy'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDownloadText(m)}
-                        className="inline-flex items-center gap-1 hover:text-slate-900 min-h-[32px] px-1"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>Download</span>
-                      </button>
-                    </div>
+
+                {/* High contrast, crisp text rendering for user message vs model markdown */}
+                {m.role === 'user' ? (
+                  <p className="text-white text-[13.5px] font-medium leading-relaxed whitespace-pre-wrap break-words m-0">
+                    {m.text}
+                  </p>
+                ) : (
+                  <div className="whitespace-pre-wrap leading-relaxed text-[13px] text-slate-800">
+                    <FormattedMarkdown content={m.text} />
                   </div>
+                )}
+
+                {m.role === 'model' && (
+                  <>
+                    {/* Small button under answer to switch app's selected location to newly named city */}
+                    {onSelectLocation && m.resolvedLocations && m.resolvedLocations.length > 0 && (
+                      <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-2">
+                        {m.resolvedLocations
+                          .filter(
+                            (loc) =>
+                              loc.name !== location.name &&
+                              (loc.city || loc.name).toLowerCase() !== (location.city || location.name).toLowerCase()
+                          )
+                          .map((targetLoc) => (
+                            <button
+                              key={targetLoc.id || targetLoc.name}
+                              type="button"
+                              onClick={() => onSelectLocation(targetLoc)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 min-h-[38px] transition-colors"
+                            >
+                              <MapPin className="w-3.5 h-3.5 text-emerald-700" aria-hidden="true" />
+                              <span>Switch dashboard to {targetLoc.city || targetLoc.name}</span>
+                            </button>
+                          ))}
+                      </div>
+                    )}
+
+                    <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                      <span className="truncate max-w-md">
+                        Sources: {m.sources?.join(' · ') || 'Connected backend feeds'}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(m)}
+                          className="inline-flex items-center gap-1 hover:text-slate-900 min-h-[32px] px-1"
+                        >
+                          {copiedId === m.id ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                          <span>{copiedId === m.id ? 'Copied' : 'Copy'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadText(m)}
+                          className="inline-flex items-center gap-1 hover:text-slate-900 min-h-[32px] px-1"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download</span>
+                        </button>
+                      </div>
+                    </div>
+                  </>
                 )}
               </div>
             </div>
@@ -287,7 +393,7 @@ export const EcoAiChatbotModule: React.FC<EcoAiChatbotModuleProps> = ({ location
                 <span className="w-1.5 h-1.5 rounded-full bg-[#14532D] animate-bounce" style={{ animationDelay: '150ms' }} />
                 <span className="w-1.5 h-1.5 rounded-full bg-[#14532D] animate-bounce" style={{ animationDelay: '300ms' }} />
               </span>
-              <span>EcoAI is checking verified telemetry and drafting an answer...</span>
+              <span>EcoAI is reasoning and drafting an answer...</span>
             </div>
           </div>
         )}
@@ -353,7 +459,7 @@ export const EcoAiChatbotModule: React.FC<EcoAiChatbotModuleProps> = ({ location
               void sendQuestion(input);
             }
           }}
-          placeholder={`Ask about air, water, waste, energy, or risks in ${cityLabel}...`}
+          placeholder={`Ask any question, or explore air, water, waste, and climate for ${cityLabel}...`}
           className="flex-1 min-w-0 min-h-[44px] px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#14532D]"
         />
         <button

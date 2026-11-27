@@ -20,7 +20,7 @@ import { apiFetch } from '../../lib/apiFetch';
 import { FormattedMarkdown } from '../FormattedMarkdown';
 import { AiSummaryResult, DashboardTab, DataSourceReport, OverviewPayload } from '../../types/env';
 import { LeafletMap } from '../LeafletMap';
-import { originLabelText, StatusBadge } from '../StatusBadge';
+import { formatProviderFailureTooltip, originLabelText, StatusBadge } from '../StatusBadge';
 import { useToast } from '../ToastProvider';
 
 interface OverviewModuleProps {
@@ -31,7 +31,8 @@ interface OverviewModuleProps {
   onOpenTab: (tab: DashboardTab) => void;
 }
 
-function renderSourceStatus(src: DataSourceReport) {
+function renderSourceStatus(src: DataSourceReport, openUpward = false) {
+  const failureTooltip = formatProviderFailureTooltip(src);
   let primaryBadge: React.ReactNode;
   if (src.status === 'Live') {
     primaryBadge = <StatusBadge level="good" label="Live" />;
@@ -46,7 +47,26 @@ function renderSourceStatus(src: DataSourceReport) {
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      {primaryBadge}
+      {failureTooltip ? (
+        <span
+          className="relative group inline-flex items-center cursor-help"
+          title={failureTooltip}
+          tabIndex={0}
+          aria-label={`${src.name} status details: ${failureTooltip}`}
+        >
+          {primaryBadge}
+          <span
+            role="tooltip"
+            className={`pointer-events-none hidden group-hover:block group-focus-within:block absolute left-0 ${
+              openUpward ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+            } z-30 w-72 max-w-[80vw] rounded-lg bg-slate-900 px-3 py-2 text-[11px] font-normal leading-relaxed text-white shadow-lg whitespace-normal break-words`}
+          >
+            {failureTooltip}
+          </span>
+        </span>
+      ) : (
+        primaryBadge
+      )}
       {src.isCached && (
         <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[11px] font-mono-tabular whitespace-nowrap">
           cached · {src.cacheAgeMinutes ?? 0}m ago
@@ -142,7 +162,7 @@ export const OverviewModule: React.FC<OverviewModuleProps> = ({ data, loading, e
       if (!data) return;
       setAiLoading(true);
       try {
-        const token = await auth.currentUser?.getIdToken().catch(() => undefined);
+        const token = await auth?.currentUser?.getIdToken().catch(() => undefined);
         const json = await apiFetch<Partial<AiSummaryResult>>('/api/ai/summary', {
           method: 'POST',
           headers: {
@@ -810,8 +830,9 @@ export const OverviewModule: React.FC<OverviewModuleProps> = ({ data, loading, e
             const viaLabel =
               topReading?.viaSource ||
               (src.status === 'Fallback' ? src.fallbackProvider : undefined);
+            const failureTooltip = formatProviderFailureTooltip(src);
             return (
-              <div key={src.id} className="border border-slate-200 rounded-lg p-3.5 space-y-2.5 text-xs">
+              <div key={src.id} title={failureTooltip} className="border border-slate-200 rounded-lg p-3.5 space-y-2.5 text-xs">
                 <div className="flex flex-col gap-2">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -864,13 +885,14 @@ export const OverviewModule: React.FC<OverviewModuleProps> = ({ data, loading, e
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {sources.map((src) => {
+              {sources.map((src, idx) => {
                 const topReading = src.readings[0];
                 const viaLabel =
                   topReading?.viaSource ||
                   (src.status === 'Fallback' ? src.fallbackProvider : undefined);
+                const failureTooltip = formatProviderFailureTooltip(src);
                 return (
-                  <tr key={src.id} className="hover:bg-slate-50/70">
+                  <tr key={src.id} title={failureTooltip} className="hover:bg-slate-50/70">
                     <td className="py-3 px-4">
                       <div className="font-semibold text-slate-900">{src.name}</div>
                       {src.fallbackDescription && (
@@ -878,7 +900,7 @@ export const OverviewModule: React.FC<OverviewModuleProps> = ({ data, loading, e
                       )}
                     </td>
                     <td className="py-3 px-4 capitalize text-slate-700">{src.category}</td>
-                    <td className="py-3 px-4">{renderSourceStatus(src)}</td>
+                    <td className="py-3 px-4">{renderSourceStatus(src, idx >= 2)}</td>
                     <td className="py-3 px-4 text-slate-700">
                       {topReading ? (
                         <div>

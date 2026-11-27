@@ -91,7 +91,7 @@ export const WasteManagementModule: React.FC<WasteManagementModuleProps> = ({ lo
       if (!res.ok || !json.result) throw new Error(json.error || 'WMI calculation failed');
       setResult(json.result);
 
-      if (auth.currentUser?.emailVerified && json.result.wmi !== null) {
+      if (db && auth?.currentUser?.emailVerified && json.result.wmi !== null) {
         try {
           await addDoc(collection(db, 'wmiResults'), {
             userId: auth.currentUser.uid,
@@ -121,7 +121,7 @@ export const WasteManagementModule: React.FC<WasteManagementModuleProps> = ({ lo
     if (!file) return;
     setUploadStatus('Parsing & validating waste dataset...');
     try {
-      const token = await auth.currentUser?.getIdToken();
+      const token = await auth?.currentUser?.getIdToken();
       const buffer = await file.arrayBuffer();
       const bytes = new Uint8Array(buffer);
       let binary = '';

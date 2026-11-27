@@ -68,26 +68,12 @@ export const OfflineIndicator: React.FC<{ pendingSyncCount?: number }> = ({ pend
   return (
     <div
       role="status"
-      className={`fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] md:bottom-4 left-3 right-3 sm:right-auto sm:left-4 z-40 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium shadow-md max-w-md ${
-        !isOnline
-          ? 'bg-amber-900 text-amber-50 border-amber-700'
-          : 'bg-[#14532D] text-emerald-50 border-emerald-700'
-      }`}
+      className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] md:bottom-4 left-3 right-3 sm:right-auto sm:left-4 z-40 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium shadow-md max-w-sm bg-slate-900 text-white border-slate-700"
     >
-      {!isOnline ? (
-        <>
-          <CloudOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          <span>
-            Offline Mode — Cached Firebase &amp; environmental data active
-            {pendingSyncCount > 0 ? ` (${pendingSyncCount} queued to sync)` : ''}
-          </span>
-        </>
-      ) : (
-        <>
-          <RefreshCw className="w-3.5 h-3.5 shrink-0 animate-spin" aria-hidden="true" />
-          <span>Back online — Syncing {pendingSyncCount} queued update(s) to Firebase...</span>
-        </>
-      )}
+      <CloudOff className="w-3.5 h-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+      <span>
+        {!isOnline ? 'Offline - changes will sync' : `Back online - syncing ${pendingSyncCount} update(s)...`}
+      </span>
     </div>
   );
 };

@@ -66,3 +66,21 @@ export function originLabelText(origin: string): string {
       return 'Verified Record';
   }
 }
+
+export function formatProviderFailureTooltip(src: {
+  status?: string;
+  healthStatus?: string;
+  httpStatus?: number | null;
+  lastError?: string | null;
+  fallbackDescription?: string;
+}): string | undefined {
+  const effectiveStatus = src.healthStatus || src.status;
+  if (effectiveStatus !== 'Fallback' && effectiveStatus !== 'Error') {
+    return undefined;
+  }
+  const detail = (src.lastError || src.fallbackDescription || 'Provider request failed').trim();
+  if (src.httpStatus && !new RegExp(`^HTTP\\s+${src.httpStatus}\\b`, 'i').test(detail)) {
+    return `HTTP ${src.httpStatus}: ${detail}`;
+  }
+  return detail;
+}

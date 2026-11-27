@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { AdminTab, AppView } from '../types/env';
-import { StatusBadge } from './StatusBadge';
+import { formatProviderFailureTooltip, StatusBadge } from './StatusBadge';
 import { useToast } from './ToastProvider';
 
 interface AdminPortalProps {
@@ -52,6 +52,7 @@ interface AdminOverviewData {
     isSampleData?: boolean;
     lastSyncAt: string | null;
     lastError: string | null;
+    httpStatus?: number | null;
   }>;
   syncLogs: Array<{ id: string; providerName: string; locationName: string; status: string; recordsIngested: number; message: string; syncedAt: string }>;
   importHistory: Array<{ id: string; fileName: string; category: string; locationName: string; totalRows: number; acceptedRows: number; rejectedRows: number; uploadedBy: string; uploadedAt: string }>;
@@ -118,7 +119,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
     setLoading(true);
     setError(null);
     try {
-      const token = await auth.currentUser?.getIdToken();
+      const token = await auth?.currentUser?.getIdToken();
       if (!token) throw new Error('Admin session token unavailable.');
       const res = await fetch('/api/admin/overview', {
         headers: { Authorization: `Bearer ${token}` },
@@ -135,6 +136,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
   }, []);
 
   const loadFirestoreAdminCollections = useCallback(async () => {
+    if (!db) return;
     try {
       const [uSnap, aSnap] = await Promise.all([
         getDocs(collection(db, 'users')),
@@ -175,7 +177,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
   }, [onSignOut]);
 
   const recordAudit = async (action: string, targetType: string, targetId: string, details: string) => {
-    if (!auth.currentUser) return;
+    if (!auth?.currentUser || !db) return;
     try {
       await addDoc(collection(db, 'auditLogs'), {
         actorUid: auth.currentUser.uid,
@@ -193,7 +195,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
 
   const handleTestProvider = async (id: string) => {
     setActionMsg(null);
-    const token = await auth.currentUser?.getIdToken();
+    const token = await auth?.currentUser?.getIdToken();
     const res = await fetch(`/api/admin/providers/${id}/test`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
@@ -207,7 +209,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
   };
 
   const handleSaveProviderSecret = async (id: string, enabled?: boolean) => {
-    const token = await auth.currentUser?.getIdToken();
+    const token = await auth?.currentUser?.getIdToken();
     const body: Record<string, unknown> = {};
     if (keyInputs[id] !== undefined) body.apiKey = keyInputs[id];
     if (enabled !== undefined) body.enabled = enabled;
@@ -226,7 +228,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
 
   const handleAddCustomProvider = async (e: React.FormEvent) => {
     e.preventDefault();
-    const token = await auth.currentUser?.getIdToken();
+    const token = await auth?.currentUser?.getIdToken();
     const res = await fetch('/api/admin/providers', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -241,6 +243,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
   };
 
   const handleToggleUserStatus = async (u: FirestoreUserRecord) => {
+    if (!db) return;
     const nextStatus = u.status === 'active' ? 'suspended' : 'active';
     try {
       await updateDoc(doc(db, 'users', u.id), {
@@ -260,7 +263,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
       setActionMsg('Please enter a brief justification (5+ chars) for modifying WMI weights.');
       return;
     }
-    const token = await auth.currentUser?.getIdToken();
+    const token = await auth?.currentUser?.getIdToken();
     const nextVersion = `EcoWMI-v1.${Math.floor(Date.now() / 10000) % 1000}`;
     const res = await fetch('/api/admin/settings', {
       method: 'POST',
@@ -272,7 +275,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
       setActionMsg(json.error || 'Weight update failed');
       return;
     }
-    if (auth.currentUser) {
+    if (auth?.currentUser && db) {
       await addDoc(collection(db, 'methodologyVersions'), {
         indexType: 'WMI',
         version: nextVersion,
@@ -291,7 +294,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
 
   const handleStartTotpEnroll = async () => {
     setMfaError(null);
-    if (!auth.currentUser) return;
+    if (!auth?.currentUser) return;
     try {
       const mfaSession = await multiFactor(auth.currentUser).getSession();
       const totpSecret = await TotpMultiFactorGenerator.generateSecret(mfaSession);
@@ -309,7 +312,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
 
   const handleFinalizeTotpEnroll = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!auth.currentUser || !totpSecretObj) return;
+    if (!auth?.currentUser || !totpSecretObj) return;
     setMfaError(null);
     try {
       const assertion = TotpMultiFactorGenerator.assertionForEnrollment(totpSecretObj, totpVerifyCode.trim());
@@ -336,7 +339,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
     { id: 'security', label: 'Audit & MFA Security', Icon: Lock },
   ];
 
-  const enrolledMfaCount = auth.currentUser ? multiFactor(auth.currentUser).enrolledFactors.length : 0;
+  const enrolledMfaCount = auth?.currentUser ? multiFactor(auth.currentUser).enrolledFactors.length : 0;
 
   return (
     <div className="min-h-screen bg-[#F6F8F7] flex">
@@ -433,7 +436,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
             <div>
               <h1 className="text-base font-bold text-slate-900">Administrator Governance Console</h1>
               <p className="text-xs text-slate-500">
-                Signed in as {auth.currentUser?.email} · MFA Factors: {enrolledMfaCount}
+                Signed in as {auth?.currentUser?.email} · MFA Factors: {enrolledMfaCount}
               </p>
             </div>
           </div>
@@ -501,7 +504,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
                 <button
                   type="button"
                   onClick={async () => {
-                    const token = await auth.currentUser?.getIdToken();
+                    const token = await auth?.currentUser?.getIdToken();
                     await fetch('/api/admin/scheduler/run', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
                     setActionMsg('Manual background ingestion cycle completed.');
                     void fetchAdminOverview();
@@ -580,7 +583,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  const token = await auth.currentUser?.getIdToken();
+                  const token = await auth?.currentUser?.getIdToken();
                   const res = await fetch('/api/admin/locations', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -656,8 +659,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
                       effectiveStatus === 'Fallback' && p.fallbackProvider
                         ? `Fallback: ${p.fallbackProvider}`
                         : effectiveStatus;
+                    const failureTooltip = formatProviderFailureTooltip(p);
                     return (
-                      <div key={p.id} className="p-4 border border-slate-200 rounded-lg space-y-2.5">
+                      <div key={p.id} title={failureTooltip} className="p-4 border border-slate-200 rounded-lg space-y-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="min-w-0">
                             <div className="text-sm font-bold text-slate-900 flex flex-wrap items-center gap-2">
@@ -669,7 +673,23 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
                             )}
                           </div>
                           <div className="flex flex-wrap items-center gap-2">
-                            <StatusBadge level={badgeLevel} label={badgeLabel} />
+                            {failureTooltip ? (
+                              <span
+                                className="relative group inline-flex items-center cursor-help"
+                                title={failureTooltip}
+                                tabIndex={0}
+                              >
+                                <StatusBadge level={badgeLevel} label={badgeLabel} />
+                                <span
+                                  role="tooltip"
+                                  className="pointer-events-none hidden group-hover:block group-focus-within:block absolute right-0 top-full mt-1.5 z-30 w-72 max-w-[80vw] rounded-lg bg-slate-900 px-3 py-2 text-[11px] font-normal leading-relaxed text-white shadow-lg whitespace-normal break-words"
+                                >
+                                  {failureTooltip}
+                                </span>
+                              </span>
+                            ) : (
+                              <StatusBadge level={badgeLevel} label={badgeLabel} />
+                            )}
                             <button
                               type="button"
                               onClick={() => void handleTestProvider(p.id)}
@@ -819,7 +839,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigate, onSignOut 
                       type="checkbox"
                       checked={data.systemConfig.forecastingEnabled}
                       onChange={async (e) => {
-                        const token = await auth.currentUser?.getIdToken();
+                        const token = await auth?.currentUser?.getIdToken();
                         await fetch('/api/admin/settings', {
                           method: 'POST',
                           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },

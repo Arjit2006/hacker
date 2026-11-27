@@ -2,7 +2,7 @@
 
 ## 1. Data Invariants
 1. A user profile (`users/{userId}`) can only be read or created by the authenticated user matching `userId` (or an `ADMIN`/`SUPER_ADMIN`), and a user can never self-assign `role: "ADMIN"` or `status: "suspended"`.
-2. Administrator privileges (`adminUsers/{userId}`) can never be granted by a normal user; only a `SUPER_ADMIN` (or the bootstrapped admin email `kuku42615@gmail.com` with `email_verified == true`) can create or update admin role documents.
+2. Administrator privileges (`adminUsers/{userId}`) can never be granted by a normal user; only a `SUPER_ADMIN` (or the bootstrapped admin email `arjit6350@gmail.com` with `email_verified == true`) can create or update admin role documents.
 3. User-owned collections (`savedLocations`, `wqiResults`, `wmiResults`, `notifications`, `reports`) must always require `incoming().userId == request.auth.uid`, enforce `userId` immutability on update, and restrict `list` queries via `resource.data.userId == request.auth.uid` (or `isAdmin()`).
 4. `auditLogs` are append-only: neither users nor admins can modify or delete existing audit entries.
 5. `methodologyVersions` and `systemSettings` can only be written by verified admins (`isAdmin()`), never by standard users.

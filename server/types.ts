@@ -217,6 +217,7 @@ export interface DataSourceReport {
   cacheAgeMinutes?: number;
   lastUpdated: string | null;
   lastError?: string | null;
+  httpStatus?: number | null;
   documentationUrl: string;
   readings: NormalizedEnvReading[];
 }
@@ -238,6 +239,7 @@ export interface ApiProviderConfig {
   isSampleData?: boolean;
   lastSyncAt: string | null;
   lastError: string | null;
+  httpStatus?: number | null;
   documentationUrl: string;
 }
 

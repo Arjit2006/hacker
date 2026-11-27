@@ -20,7 +20,7 @@ export const EnergyModule: React.FC<EnergyModuleProps> = ({ location, data, onDa
     if (!file) return;
     setUploadStatus('Parsing & validating energy dataset...');
     try {
-      const token = await auth.currentUser?.getIdToken();
+      const token = await auth?.currentUser?.getIdToken();
       const buffer = await file.arrayBuffer();
       const bytes = new Uint8Array(buffer);
       let binary = '';

@@ -101,7 +101,7 @@ export const WaterQualityModule: React.FC<WaterQualityModuleProps> = ({ location
       setResult(json.result);
 
       // Persist calculation history to Firestore when verified user is signed in
-      if (auth.currentUser?.emailVerified && json.result.wqi !== null) {
+      if (db && auth?.currentUser?.emailVerified && json.result.wqi !== null) {
         try {
           await addDoc(collection(db, 'wqiResults'), {
             userId: auth.currentUser.uid,
@@ -134,7 +134,7 @@ export const WaterQualityModule: React.FC<WaterQualityModuleProps> = ({ location
     if (!file) return;
     setUploadStatus('Parsing & validating file...');
     try {
-      const token = await auth.currentUser?.getIdToken();
+      const token = await auth?.currentUser?.getIdToken();
       const buffer = await file.arrayBuffer();
       const bytes = new Uint8Array(buffer);
       let binary = '';

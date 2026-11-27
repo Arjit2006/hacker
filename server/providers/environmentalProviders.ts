@@ -9,12 +9,86 @@ import {
 
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10-minute provider cache
 
-// Server-side in-memory secret store (never exposed to browser clients)
-const runtimeSecrets: Record<string, string> = {
-  OPENAQ_API_KEY: process.env.OPENAQ_API_KEY || '',
-  DATA_GOV_IN_API_KEY: process.env.DATA_GOV_IN_API_KEY || '',
-  EMBER_API_KEY: process.env.EMBER_API_KEY || '',
-};
+// Server-side in-memory secret overrides (never exposed to browser clients)
+const runtimeSecrets: Record<string, string> = {};
+const clearedSecrets = new Set<string>();
+
+export function getProviderSecret(envVarName?: string): string {
+  if (!envVarName) return '';
+  if (clearedSecrets.has(envVarName)) return '';
+  const override = runtimeSecrets[envVarName];
+  if (override !== undefined && override.trim()) return override.trim();
+  return (process.env[envVarName] || '').trim();
+}
+
+export function logProviderEnvStatus(): void {
+  console.log('[Providers] Environment API key status (boolean only):', {
+    OPENAQ_API_KEY: Boolean(getProviderSecret('OPENAQ_API_KEY')),
+    DATA_GOV_IN_API_KEY: Boolean(getProviderSecret('DATA_GOV_IN_API_KEY')),
+    EMBER_API_KEY: Boolean(getProviderSecret('EMBER_API_KEY')),
+  });
+}
+
+function redactSecretsInText(input: string): string {
+  let out = input
+    .replace(/([?&](?:api[-_]?key|key|token)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._\-]+/gi, '$1[REDACTED]');
+  for (const keyName of ['OPENAQ_API_KEY', 'DATA_GOV_IN_API_KEY', 'EMBER_API_KEY']) {
+    const val = getProviderSecret(keyName);
+    if (val && val.length >= 6) {
+      out = out.split(val).join('[REDACTED]');
+    }
+  }
+  return out;
+}
+
+function formatFetchError(err: unknown): string {
+  if (!err) return 'Network request failed';
+  const e = err as Error & { cause?: unknown; code?: string };
+  if (e.name === 'AbortError') {
+    return 'Network timeout (no HTTP response received)';
+  }
+  const cause = e.cause as (Error & { code?: string; address?: string; port?: number }) | undefined;
+  if (cause) {
+    const code = cause.code ? String(cause.code) : '';
+    const msg = cause.message ? String(cause.message) : String(cause);
+    const detail = code && !msg.includes(code) ? `${code}: ${msg}` : msg || code || 'Connection failed';
+    return redactSecretsInText(`Network error (no HTTP response): ${detail}`);
+  }
+  return redactSecretsInText(e.message || String(err));
+}
+
+async function extractHttpError(res: Response): Promise<{ httpStatus: number; message: string }> {
+  let detail = '';
+  try {
+    const raw = (await res.text()).trim();
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as {
+          detail?: unknown;
+          message?: unknown;
+          error?: unknown;
+          title?: unknown;
+        };
+        const candidate = parsed.detail ?? parsed.message ?? parsed.error ?? parsed.title;
+        if (typeof candidate === 'string' && candidate.trim()) {
+          detail = candidate.trim();
+        } else if (Array.isArray(candidate) && candidate.length > 0) {
+          detail = JSON.stringify(candidate).slice(0, 180);
+        }
+      } catch {
+        detail = raw.replace(/\s+/g, ' ').slice(0, 180);
+      }
+    }
+  } catch {
+    // Ignore body read error
+  }
+  const cleanDetail = redactSecretsInText(detail || res.statusText || 'Request failed');
+  return {
+    httpStatus: res.status,
+    message: `HTTP ${res.status}: ${cleanDetail}`,
+  };
+}
 
 interface CachedAdapterEntry {
   report: DataSourceReport;
@@ -77,13 +151,13 @@ const providers: ApiProviderConfig[] = [
     endpoint: 'https://api.openaq.org/v3/locations',
     authType: 'api_key_header',
     envVarName: 'OPENAQ_API_KEY',
-    hasKeyConfigured: Boolean(runtimeSecrets.OPENAQ_API_KEY),
+    hasKeyConfigured: Boolean(getProviderSecret('OPENAQ_API_KEY')),
     refreshIntervalMinutes: 60,
     enabled: true,
     status: 'connected',
-    healthStatus: runtimeSecrets.OPENAQ_API_KEY ? 'Live' : 'Fallback',
-    fallbackProvider: runtimeSecrets.OPENAQ_API_KEY ? undefined : 'Open-Meteo AQ',
-    fallbackDescription: runtimeSecrets.OPENAQ_API_KEY
+    healthStatus: getProviderSecret('OPENAQ_API_KEY') ? 'Live' : 'Fallback',
+    fallbackProvider: getProviderSecret('OPENAQ_API_KEY') ? undefined : 'Open-Meteo AQ',
+    fallbackDescription: getProviderSecret('OPENAQ_API_KEY')
       ? undefined
       : 'OPENAQ_API_KEY not configured — using Open-Meteo AQ fallback',
     lastSyncAt: null,
@@ -97,13 +171,13 @@ const providers: ApiProviderConfig[] = [
     endpoint: 'https://api.data.gov.in/resource/3b01bcb8-0b14-4abf-b6f2-c1bfd384ba69',
     authType: 'api_key_query',
     envVarName: 'DATA_GOV_IN_API_KEY',
-    hasKeyConfigured: Boolean(runtimeSecrets.DATA_GOV_IN_API_KEY),
+    hasKeyConfigured: Boolean(getProviderSecret('DATA_GOV_IN_API_KEY')),
     refreshIntervalMinutes: 60,
     enabled: true,
     status: 'connected',
-    healthStatus: runtimeSecrets.DATA_GOV_IN_API_KEY ? 'Live' : 'Fallback',
-    fallbackProvider: runtimeSecrets.DATA_GOV_IN_API_KEY ? undefined : 'Open-Meteo AQ',
-    fallbackDescription: runtimeSecrets.DATA_GOV_IN_API_KEY
+    healthStatus: getProviderSecret('DATA_GOV_IN_API_KEY') ? 'Live' : 'Fallback',
+    fallbackProvider: getProviderSecret('DATA_GOV_IN_API_KEY') ? undefined : 'Open-Meteo AQ',
+    fallbackDescription: getProviderSecret('DATA_GOV_IN_API_KEY')
       ? undefined
       : 'DATA_GOV_IN_API_KEY not configured — using Open-Meteo AQ fallback',
     lastSyncAt: null,
@@ -151,25 +225,28 @@ const providers: ApiProviderConfig[] = [
     endpoint: 'https://api.ember-energy.org/v1/electricity-generation/monthly',
     authType: 'api_key_query',
     envVarName: 'EMBER_API_KEY',
-    hasKeyConfigured: Boolean(runtimeSecrets.EMBER_API_KEY),
+    hasKeyConfigured: Boolean(getProviderSecret('EMBER_API_KEY')),
     refreshIntervalMinutes: 360,
     enabled: true,
     status: 'connected',
-    healthStatus: runtimeSecrets.EMBER_API_KEY ? 'Live' : 'Fallback',
-    fallbackProvider: runtimeSecrets.EMBER_API_KEY ? undefined : 'World Bank',
-    fallbackDescription: runtimeSecrets.EMBER_API_KEY
+    healthStatus: getProviderSecret('EMBER_API_KEY') ? 'Live' : 'Fallback',
+    fallbackProvider: getProviderSecret('EMBER_API_KEY') ? undefined : 'World Bank',
+    fallbackDescription: getProviderSecret('EMBER_API_KEY')
       ? undefined
       : 'EMBER_API_KEY not configured — using World Bank electricity indicators',
     lastSyncAt: null,
     lastError: null,
-    documentationUrl: 'https://ember-energy.org/data/api/',
+    documentationUrl: 'https://api.ember-energy.org/v1/docs',
   },
 ];
 
 const syncLogs: ApiSyncLog[] = [];
 
 export function getProviders(): ApiProviderConfig[] {
-  return providers.map((p) => ({ ...p }));
+  return providers.map((p) => ({
+    ...p,
+    hasKeyConfigured: p.authType === 'none' || Boolean(getProviderSecret(p.envVarName)),
+  }));
 }
 
 export function getSyncLogs(): ApiSyncLog[] {
@@ -224,19 +301,28 @@ export function updateProviderConfig(
     provider.endpoint = updates.endpoint;
   }
   if (updates.apiKey !== undefined && provider.envVarName) {
-    runtimeSecrets[provider.envVarName] = updates.apiKey.trim();
-    provider.hasKeyConfigured = Boolean(runtimeSecrets[provider.envVarName]);
+    const trimmed = updates.apiKey.trim();
+    if (trimmed) {
+      clearedSecrets.delete(provider.envVarName);
+      runtimeSecrets[provider.envVarName] = trimmed;
+    } else {
+      delete runtimeSecrets[provider.envVarName];
+      clearedSecrets.add(provider.envVarName);
+    }
+    provider.hasKeyConfigured = Boolean(getProviderSecret(provider.envVarName));
     if (provider.hasKeyConfigured) {
       provider.status = provider.enabled ? 'connected' : 'disabled';
       provider.healthStatus = 'Live';
       provider.fallbackProvider = undefined;
       provider.fallbackDescription = undefined;
       provider.lastError = null;
+      provider.httpStatus = null;
     } else {
       provider.status = 'connected';
       provider.healthStatus = 'Fallback';
       provider.fallbackDescription = `${provider.envVarName} cleared — using fallback feed`;
       provider.lastError = null;
+      provider.httpStatus = null;
     }
     // Clear cache entries for this provider so next fetch tries the updated credential
     for (const k of adapterCache.keys()) {
@@ -310,7 +396,7 @@ async function fetchWithRetry(url: string, options?: RequestInit, retries = 2, t
       }
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error('Network request failed');
+  throw new Error(formatFetchError(lastErr));
 }
 
 // =========================================================================
@@ -540,11 +626,12 @@ export async function fetchOpenMeteoAirQuality(lat: number, lon: number, pastDay
     .filter((pt) => new Date(pt.timestamp).getTime() <= nowMs);
 
   let openAqStations: LiveAirQualityData['openAqStations'];
-  if (runtimeSecrets.OPENAQ_API_KEY) {
+  const openAqKey = getProviderSecret('OPENAQ_API_KEY');
+  if (openAqKey) {
     try {
       const aqRes = await fetchWithRetry(
-        `https://api.openaq.org/v3/locations?coordinates=${lat},${lon}&radius=25000&limit=5`,
-        { headers: { 'X-API-Key': runtimeSecrets.OPENAQ_API_KEY } },
+        `https://api.openaq.org/v3/locations?coordinates=${lat.toFixed(4)},${lon.toFixed(4)}&radius=25000&limit=5`,
+        { headers: { 'X-API-Key': openAqKey, Accept: 'application/json' } },
         1,
         5000
       );
@@ -784,7 +871,8 @@ function updateProviderMeta(
   fallbackDescription?: string,
   lastError?: string | null,
   isSampleData?: boolean,
-  fallbackProvider?: string
+  fallbackProvider?: string,
+  httpStatus?: number | null
 ) {
   const p = providers.find((x) => x.id === id);
   if (!p) return;
@@ -793,6 +881,7 @@ function updateProviderMeta(
   p.fallbackProvider = fallbackProvider;
   p.fallbackDescription = fallbackDescription;
   p.lastError = lastError ?? null;
+  p.httpStatus = httpStatus ?? null;
   p.isSampleData = Boolean(isSampleData);
   p.status = healthStatus === 'Error' ? 'error' : 'connected';
 }
@@ -823,9 +912,20 @@ function buildNormalized(
 }
 
 async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<CachedAdapterEntry> {
+  const prov = providers.find((p) => p.id === id);
+  if (!prov) {
+    throw new Error(`Unknown provider adapter: ${id}`);
+  }
+
+  const currentHasKey = prov.authType === 'none' || Boolean(getProviderSecret(prov.envVarName));
   const cacheKey = `${id}:${ctx.countryCode.toUpperCase()}:${ctx.lat.toFixed(2)},${ctx.lon.toFixed(2)}`;
   const cached = adapterCache.get(cacheKey);
-  if (!ctx.bypassCache && cached && Date.now() - cached.cachedAtMs < CACHE_TTL_MS) {
+  if (
+    !ctx.bypassCache &&
+    cached &&
+    cached.report.hasKeyConfigured === currentHasKey &&
+    Date.now() - cached.cachedAtMs < CACHE_TTL_MS
+  ) {
     const ageMinutes = Math.max(0, Math.floor((Date.now() - cached.cachedAtMs) / 60_000));
     const clonedReport: DataSourceReport = {
       ...cached.report,
@@ -840,12 +940,7 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
     return { ...cached, report: clonedReport };
   }
 
-  const prov = providers.find((p) => p.id === id);
   const nowIso = new Date().toISOString();
-
-  if (!prov) {
-    throw new Error(`Unknown provider adapter: ${id}`);
-  }
 
   // 1. Open-Meteo Air Quality
   if (id === 'open-meteo-aq') {
@@ -1031,26 +1126,125 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
 
   // 4. OpenAQ v3 Ground Stations (Live if OPENAQ_API_KEY set, else automatic fallback to Open-Meteo AQ)
   if (id === 'openaq-v3') {
-    const apiKey = runtimeSecrets.OPENAQ_API_KEY;
+    const apiKey = getProviderSecret('OPENAQ_API_KEY');
     let apiErrorMsg: string | null = null;
+    let httpStatus: number | null = null;
+
     if (apiKey) {
       try {
         const res = await fetchWithRetry(
-          `https://api.openaq.org/v3/locations?coordinates=${ctx.lat},${ctx.lon}&radius=25000&limit=5`,
+          `https://api.openaq.org/v3/locations?coordinates=${ctx.lat.toFixed(4)},${ctx.lon.toFixed(4)}&radius=25000&limit=5`,
           { headers: { 'X-API-Key': apiKey, Accept: 'application/json' } },
           1,
-          6000
+          7000
         );
         if (res.ok) {
           const json = (await res.json()) as {
-            results?: Array<{ id: number; name: string; locality?: string; distance?: number }>;
+            results?: Array<{
+              id: number;
+              name: string;
+              locality?: string;
+              distance?: number;
+              datetimeLast?: { utc?: string };
+              sensors?: Array<{
+                id: number;
+                parameter?: { name?: string; displayName?: string; units?: string };
+                latest?: { value?: number | null; datetime?: { utc?: string } };
+              }>;
+            }>;
           };
-          const count = json.results?.length ?? 0;
+          const stations = json.results ?? [];
+          const count = stations.length;
           const status: ProviderHealthStatus = 'Live';
-          const readings: NormalizedEnvReading[] = [
-            buildNormalized(prov.name, 'air', ctx.locationName, 'Nearby Stations (25km)', count, 'stations', nowIso, status),
-          ];
-          updateProviderMeta(id, status, nowIso, undefined, null);
+          const readings: NormalizedEnvReading[] = [];
+
+          // Inspect up to 3 nearest stations (prioritizing those with recent timestamps)
+          const sortedStations = [...stations].sort((a, b) => {
+            const ta = a.datetimeLast?.utc ? Date.parse(a.datetimeLast.utc) : 0;
+            const tb = b.datetimeLast?.utc ? Date.parse(b.datetimeLast.utc) : 0;
+            return tb - ta;
+          });
+
+          for (const station of sortedStations.slice(0, 3)) {
+            if (readings.length >= 3) break;
+            const sensorMap = new Map<number, { label: string; unit: string }>();
+            for (const s of station.sensors ?? []) {
+              const label = s.parameter?.displayName || s.parameter?.name || '';
+              if (s.id && label) {
+                sensorMap.set(s.id, { label, unit: s.parameter?.units || 'µg/m³' });
+              }
+            }
+
+            // Try /v3/locations/{id}/latest for fresh live values
+            let gotLatest = false;
+            try {
+              const latestRes = await fetchWithRetry(
+                `https://api.openaq.org/v3/locations/${station.id}/latest`,
+                { headers: { 'X-API-Key': apiKey, Accept: 'application/json' } },
+                0,
+                5000
+              );
+              if (latestRes.ok) {
+                const latestJson = (await latestRes.json()) as {
+                  results?: Array<{
+                    sensorsId?: number;
+                    value?: number | null;
+                    datetime?: { utc?: string };
+                  }>;
+                };
+                for (const item of latestJson.results ?? []) {
+                  if (item.value === null || item.value === undefined || !Number.isFinite(item.value)) continue;
+                  const meta = item.sensorsId ? sensorMap.get(item.sensorsId) : undefined;
+                  if (!meta) continue;
+                  readings.push(
+                    buildNormalized(
+                      prov.name,
+                      'air',
+                      station.name || ctx.locationName,
+                      meta.label,
+                      Number(item.value.toFixed(2)),
+                      meta.unit,
+                      item.datetime?.utc || station.datetimeLast?.utc || nowIso,
+                      status
+                    )
+                  );
+                  gotLatest = true;
+                  if (readings.length >= 3) break;
+                }
+              }
+            } catch {
+              // Fall back to inline sensors[].latest if /latest sub-call fails
+            }
+
+            if (!gotLatest) {
+              for (const s of station.sensors ?? []) {
+                const val = s.latest?.value;
+                if (val === null || val === undefined || !Number.isFinite(val)) continue;
+                const label = s.parameter?.displayName || s.parameter?.name || 'Pollutant';
+                readings.push(
+                  buildNormalized(
+                    prov.name,
+                    'air',
+                    station.name || ctx.locationName,
+                    label,
+                    Number(val.toFixed(2)),
+                    s.parameter?.units || 'µg/m³',
+                    s.latest?.datetime?.utc || station.datetimeLast?.utc || nowIso,
+                    status
+                  )
+                );
+                if (readings.length >= 3) break;
+              }
+            }
+          }
+
+          if (readings.length === 0) {
+            readings.push(
+              buildNormalized(prov.name, 'air', ctx.locationName, 'Nearby Stations (25km)', count, 'stations', nowIso, status)
+            );
+          }
+
+          updateProviderMeta(id, status, nowIso, undefined, null, false, undefined, res.status);
           const entry: CachedAdapterEntry = {
             cachedAtMs: Date.now(),
             report: {
@@ -1062,6 +1256,7 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
               envVarName: 'OPENAQ_API_KEY',
               hasKeyConfigured: true,
               status,
+              httpStatus: res.status,
               isCached: false,
               cachedAt: nowIso,
               cacheAgeMinutes: 0,
@@ -1073,17 +1268,19 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
           adapterCache.set(cacheKey, entry);
           return entry;
         } else {
-          apiErrorMsg = `HTTP ${res.status}: ${res.statusText || 'Request failed'}`;
+          const errInfo = await extractHttpError(res);
+          httpStatus = errInfo.httpStatus;
+          apiErrorMsg = errInfo.message;
         }
       } catch (err) {
-        apiErrorMsg = err instanceof Error ? err.message : String(err);
+        apiErrorMsg = formatFetchError(err);
       }
     }
 
     const air = ctx.airData ?? (await fetchOpenMeteoAirQuality(ctx.lat, ctx.lon, 7).catch(() => null));
     if (!air) {
       const msg = apiErrorMsg ? `OpenAQ v3 error (${apiErrorMsg}) and Open-Meteo AQ fallback both failed` : 'OpenAQ v3 and Open-Meteo AQ fallback both failed';
-      updateProviderMeta(id, 'Error', nowIso, undefined, msg);
+      updateProviderMeta(id, 'Error', nowIso, undefined, msg, false, undefined, httpStatus);
       return {
         cachedAtMs: Date.now(),
         report: {
@@ -1095,6 +1292,7 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
           envVarName: 'OPENAQ_API_KEY',
           hasKeyConfigured: Boolean(apiKey),
           status: 'Error',
+          httpStatus,
           isCached: false,
           lastUpdated: nowIso,
           lastError: msg,
@@ -1111,14 +1309,14 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
       : apiKey
         ? 'OpenAQ v3 unavailable — using Open-Meteo AQ'
         : 'OPENAQ_API_KEY not set — using Open-Meteo AQ';
-    const lastErrText = apiErrorMsg ? `OpenAQ API error: ${apiErrorMsg}` : (apiKey ? 'OpenAQ v3 API unavailable' : 'OPENAQ_API_KEY not configured');
+    const lastErrText = apiErrorMsg ? apiErrorMsg : (apiKey ? 'OpenAQ v3 API unavailable' : 'OPENAQ_API_KEY not configured');
 
     const readings: NormalizedEnvReading[] = [
       buildNormalized(prov.name, 'air', ctx.locationName, 'PM2.5', air.current.pm25, 'µg/m³', air.current.time || nowIso, status, {
         viaSource: 'Open-Meteo AQ',
       }),
     ];
-    updateProviderMeta(id, status, nowIso, fallbackDesc, lastErrText, false, fallbackProv);
+    updateProviderMeta(id, status, nowIso, fallbackDesc, lastErrText, false, fallbackProv, httpStatus);
     const entry: CachedAdapterEntry = {
       cachedAtMs: Date.now(),
       report: {
@@ -1130,6 +1328,7 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
         envVarName: 'OPENAQ_API_KEY',
         hasKeyConfigured: Boolean(apiKey),
         status,
+        httpStatus,
         fallbackProvider: fallbackProv,
         fallbackDescription: fallbackDesc,
         lastError: lastErrText,
@@ -1147,67 +1346,148 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
 
   // 5. CPCB / data.gov.in Air & Water (Live with DATA_GOV_IN_API_KEY, else fallback to Open-Meteo AQ)
   if (id === 'cpcb-datagovin') {
-    const apiKey = runtimeSecrets.DATA_GOV_IN_API_KEY;
+    const apiKey = getProviderSecret('DATA_GOV_IN_API_KEY');
     let apiErrorMsg: string | null = null;
+    let httpStatus: number | null = null;
+
     if (apiKey) {
       try {
-        const city = ctx.locationName.split(',')[0].trim();
-        const url = `${prov.endpoint}?api-key=${encodeURIComponent(apiKey)}&format=json&limit=5${city ? `&filters[city]=${encodeURIComponent(city)}` : ''}`;
-        const res = await fetchWithRetry(url, { headers: { Accept: 'application/json' } }, 1, 6000);
+        const parts = ctx.locationName.split(',').map((s) => s.trim()).filter(Boolean);
+        const rawCity = parts[0] || '';
+        const cityAliases: Record<string, string> = {
+          'new delhi': 'Delhi',
+          bangalore: 'Bengaluru',
+          bombay: 'Mumbai',
+          calcutta: 'Kolkata',
+          madras: 'Chennai',
+          gurgaon: 'Gurugram',
+          allahabad: 'Prayagraj',
+          banaras: 'Varanasi',
+        };
+        const normalizedCity = cityAliases[rawCity.toLowerCase()] || rawCity;
+        const cityParam = normalizedCity ? `&filters[city]=${encodeURIComponent(normalizedCity)}` : '';
+        const url = `${prov.endpoint}?api-key=${encodeURIComponent(apiKey)}&format=json&offset=0&limit=50${cityParam}`;
+        let res = await fetchWithRetry(url, { headers: { Accept: 'application/json' } }, 1, 7000);
         if (res.ok) {
-          const json = (await res.json()) as { records?: Array<{ pollutant_id?: string; pollutant_avg?: string; station?: string }> };
-          const recs = json.records ?? [];
-          if (recs.length > 0) {
-            const status: ProviderHealthStatus = 'Live';
-            const readings = recs.slice(0, 3).map((r) =>
-              buildNormalized(
-                prov.name,
-                'air',
-                r.station || ctx.locationName,
-                r.pollutant_id || 'Pollutant',
-                r.pollutant_avg ? Number(r.pollutant_avg) : null,
-                'µg/m³',
-                nowIso,
-                status
-              )
-            );
-            updateProviderMeta(id, status, nowIso, undefined, null);
-            const entry: CachedAdapterEntry = {
-              cachedAtMs: Date.now(),
-              report: {
-                id: prov.id,
-                name: prov.name,
-                category: prov.category,
-                endpoint: prov.endpoint,
-                authType: prov.authType,
-                envVarName: 'DATA_GOV_IN_API_KEY',
-                hasKeyConfigured: true,
-                status,
-                isCached: false,
-                cachedAt: nowIso,
-                cacheAgeMinutes: 0,
-                lastUpdated: nowIso,
-                documentationUrl: prov.documentationUrl,
-                readings,
-              },
-            };
-            adapterCache.set(cacheKey, entry);
-            return entry;
+          type CpcbResponse = {
+            status?: string;
+            message?: string;
+            error?: string;
+            records?: Array<{
+              city?: string;
+              state?: string;
+              station?: string;
+              last_update?: string;
+              pollutant_id?: string;
+              pollutant_avg?: string | number | null;
+            }>;
+          };
+          let json = (await res.json()) as CpcbResponse;
+          // If Indian location matched 0 records by city name and a state is available, retry by state
+          if (
+            json.status !== 'error' &&
+            !json.error &&
+            (json.records?.length ?? 0) === 0 &&
+            ctx.countryCode.toUpperCase() === 'IN' &&
+            parts[1]
+          ) {
+            const stateUrl = `${prov.endpoint}?api-key=${encodeURIComponent(apiKey)}&format=json&offset=0&limit=50&filters[state]=${encodeURIComponent(parts[1])}`;
+            const stateRes = await fetchWithRetry(stateUrl, { headers: { Accept: 'application/json' } }, 0, 5000);
+            if (stateRes.ok) {
+              res = stateRes;
+              json = (await stateRes.json()) as CpcbResponse;
+            }
+          }
+          if (json.status === 'error' || json.error) {
+            httpStatus = res.status;
+            apiErrorMsg = `HTTP ${res.status}: ${redactSecretsInText(String(json.message || json.error || 'data.gov.in API error'))}`;
           } else {
-            apiErrorMsg = 'data.gov.in returned zero records for location';
+            const recs = json.records ?? [];
+            const numericRecs = recs.filter((r) => {
+              if (r.pollutant_avg === null || r.pollutant_avg === undefined) return false;
+              const n = Number(r.pollutant_avg);
+              return Number.isFinite(n);
+            });
+            const usableRecs = numericRecs.length > 0 ? numericRecs : recs;
+
+            if (usableRecs.length > 0) {
+              const priority = ['PM2.5', 'PM10', 'NO2', 'O3', 'SO2', 'CO'];
+              const picked: typeof usableRecs = [];
+              const seenPol = new Set<string>();
+              for (const target of priority) {
+                const match = usableRecs.find((r) => (r.pollutant_id || '').toUpperCase() === target);
+                if (match && !seenPol.has(target)) {
+                  seenPol.add(target);
+                  picked.push(match);
+                }
+              }
+              for (const r of usableRecs) {
+                if (picked.length >= 4) break;
+                const pol = (r.pollutant_id || 'Pollutant').toUpperCase();
+                if (!seenPol.has(pol)) {
+                  seenPol.add(pol);
+                  picked.push(r);
+                }
+              }
+
+              const status: ProviderHealthStatus = 'Live';
+              const readings = picked.slice(0, 4).map((r) => {
+                const pol = r.pollutant_id || 'Pollutant';
+                const num = r.pollutant_avg !== null && r.pollutant_avg !== undefined ? Number(r.pollutant_avg) : null;
+                const unit = pol.toUpperCase() === 'CO' ? 'mg/m³' : 'µg/m³';
+                return buildNormalized(
+                  prov.name,
+                  'air',
+                  r.station || r.city || ctx.locationName,
+                  pol,
+                  num !== null && Number.isFinite(num) ? num : null,
+                  unit,
+                  nowIso,
+                  status
+                );
+              });
+              updateProviderMeta(id, status, nowIso, undefined, null, false, undefined, res.status);
+              const entry: CachedAdapterEntry = {
+                cachedAtMs: Date.now(),
+                report: {
+                  id: prov.id,
+                  name: prov.name,
+                  category: prov.category,
+                  endpoint: prov.endpoint,
+                  authType: prov.authType,
+                  envVarName: 'DATA_GOV_IN_API_KEY',
+                  hasKeyConfigured: true,
+                  status,
+                  httpStatus: res.status,
+                  isCached: false,
+                  cachedAt: nowIso,
+                  cacheAgeMinutes: 0,
+                  lastUpdated: nowIso,
+                  documentationUrl: prov.documentationUrl,
+                  readings,
+                },
+              };
+              adapterCache.set(cacheKey, entry);
+              return entry;
+            } else {
+              httpStatus = res.status;
+              apiErrorMsg = `HTTP ${res.status}: data.gov.in returned 0 CPCB records for "${normalizedCity || ctx.locationName}"`;
+            }
           }
         } else {
-          apiErrorMsg = `HTTP ${res.status}: ${res.statusText || 'Request failed'}`;
+          const errInfo = await extractHttpError(res);
+          httpStatus = errInfo.httpStatus;
+          apiErrorMsg = errInfo.message;
         }
       } catch (err) {
-        apiErrorMsg = err instanceof Error ? err.message : String(err);
+        apiErrorMsg = formatFetchError(err);
       }
     }
 
     const air = ctx.airData ?? (await fetchOpenMeteoAirQuality(ctx.lat, ctx.lon, 7).catch(() => null));
     if (!air) {
       const msg = apiErrorMsg ? `data.gov.in error (${apiErrorMsg}) and Open-Meteo AQ fallback both failed` : 'CPCB / data.gov.in and Open-Meteo AQ fallback both failed';
-      updateProviderMeta(id, 'Error', nowIso, undefined, msg);
+      updateProviderMeta(id, 'Error', nowIso, undefined, msg, false, undefined, httpStatus);
       return {
         cachedAtMs: Date.now(),
         report: {
@@ -1219,6 +1499,7 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
           envVarName: 'DATA_GOV_IN_API_KEY',
           hasKeyConfigured: Boolean(apiKey),
           status: 'Error',
+          httpStatus,
           isCached: false,
           lastUpdated: nowIso,
           lastError: msg,
@@ -1235,14 +1516,14 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
       : apiKey
         ? 'data.gov.in CPCB feed returned no matching station — using Open-Meteo AQ'
         : 'DATA_GOV_IN_API_KEY not set — using Open-Meteo AQ';
-    const lastErrText = apiErrorMsg ? `data.gov.in API error: ${apiErrorMsg}` : (apiKey ? 'data.gov.in feed returned no records' : 'DATA_GOV_IN_API_KEY not configured');
+    const lastErrText = apiErrorMsg ? apiErrorMsg : (apiKey ? 'data.gov.in feed returned no records' : 'DATA_GOV_IN_API_KEY not configured');
 
     const readings: NormalizedEnvReading[] = [
       buildNormalized(prov.name, 'air', ctx.locationName, 'PM10', air.current.pm10, 'µg/m³', air.current.time || nowIso, status, {
         viaSource: 'Open-Meteo AQ',
       }),
     ];
-    updateProviderMeta(id, status, nowIso, fallbackDesc, lastErrText, false, fallbackProv);
+    updateProviderMeta(id, status, nowIso, fallbackDesc, lastErrText, false, fallbackProv, httpStatus);
     const entry: CachedAdapterEntry = {
       cachedAtMs: Date.now(),
       report: {
@@ -1254,6 +1535,7 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
         envVarName: 'DATA_GOV_IN_API_KEY',
         hasKeyConfigured: Boolean(apiKey),
         status,
+        httpStatus,
         fallbackProvider: fallbackProv,
         fallbackDescription: fallbackDesc,
         lastError: lastErrText,
@@ -1427,67 +1709,133 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
 
   // 8. Ember Energy Data API (Live with EMBER_API_KEY, else fallback to World Bank Energy)
   if (id === 'ember-energy') {
-    const apiKey = runtimeSecrets.EMBER_API_KEY;
-    const countryName = ctx.energyData?.countryName || (ctx.countryCode === 'IN' ? 'India' : ctx.countryCode);
+    const apiKey = getProviderSecret('EMBER_API_KEY');
+    const cc2 = (ctx.countryCode || 'IN').toUpperCase();
+    const ISO2_TO_ISO3: Record<string, string> = {
+      IN: 'IND', US: 'USA', GB: 'GBR', DE: 'DEU', FR: 'FRA', JP: 'JPN', CN: 'CHN',
+      BR: 'BRA', CA: 'CAN', AU: 'AUS', SG: 'SGP', KR: 'KOR', IT: 'ITA', ES: 'ESP',
+      NL: 'NLD', SE: 'SWE', NO: 'NOR', DK: 'DNK', FI: 'FIN', PL: 'POL', ID: 'IDN',
+      TH: 'THA', VN: 'VNM', MY: 'MYS', PH: 'PHL', BD: 'BGD', PK: 'PAK', ZA: 'ZAF',
+      EG: 'EGY', NG: 'NGA', KE: 'KEN', MX: 'MEX', AR: 'ARG', CL: 'CHL', CO: 'COL',
+      AE: 'ARE', SA: 'SAU', TR: 'TUR', RU: 'RUS', UA: 'UKR', NZ: 'NZL', CH: 'CHE',
+      AT: 'AUT', BE: 'BEL', IE: 'IRL', PT: 'PRT', GR: 'GRC', CZ: 'CZE', RO: 'ROU',
+    };
+    const iso3 = ISO2_TO_ISO3[cc2];
+    const countryName = ctx.energyData?.countryName || (cc2 === 'IN' ? 'India' : cc2);
     let apiErrorMsg: string | null = null;
+    let httpStatus: number | null = null;
+
     if (apiKey) {
       try {
-        const url = `${prov.endpoint}?entity=${encodeURIComponent(countryName)}&api_key=${encodeURIComponent(apiKey)}`;
-        const res = await fetchWithRetry(url, { headers: { Accept: 'application/json' } }, 1, 6000);
+        const currentYear = new Date().getFullYear();
+        const safeStartYear = Math.min(currentYear - 2, 2024);
+        const startDate = `${safeStartYear}-01`;
+        const entityParam = iso3
+          ? `entity_code=${encodeURIComponent(iso3)}`
+          : `entity=${encodeURIComponent(countryName)}`;
+        const url = `${prov.endpoint}?${entityParam}&start_date=${encodeURIComponent(startDate)}&api_key=${encodeURIComponent(apiKey)}`;
+        let res = await fetchWithRetry(url, { headers: { Accept: 'application/json' } }, 1, 7000);
         if (res.ok) {
-          const json = (await res.json()) as {
-            data?: Array<{ date?: string; generation_twh?: number; series?: string }>;
+          type EmberResponse = {
+            data?: Array<{
+              entity?: string;
+              entity_code?: string;
+              date?: string;
+              series?: string;
+              is_aggregate_series?: boolean;
+              generation_twh?: number | null;
+              share_of_generation_pct?: number | null;
+            }>;
           };
-          const rows = json.data ?? [];
-          const total = rows.reduce((sum, r) => sum + (Number(r.generation_twh) || 0), 0);
-          const latestDate = rows[rows.length - 1]?.date || nowIso;
-          const status: ProviderHealthStatus = 'Live';
-          const readings: NormalizedEnvReading[] = [
-            buildNormalized(prov.name, 'energy', countryName, 'Monthly Generation Sample', Number(total.toFixed(2)), 'TWh', latestDate, status),
-          ];
-          updateProviderMeta(id, status, nowIso, undefined, null);
-          const entry: CachedAdapterEntry = {
-            cachedAtMs: Date.now(),
-            extra: {
-              available: true,
-              status,
-              source: prov.name,
-              latestGenerationTwh: Number(total.toFixed(2)),
-              latestCleanSharePct: null,
-              period: latestDate,
-              isFallback: false,
-            },
-            report: {
-              id: prov.id,
-              name: prov.name,
-              category: 'energy',
-              endpoint: prov.endpoint,
-              authType: prov.authType,
-              envVarName: 'EMBER_API_KEY',
-              hasKeyConfigured: true,
-              status,
-              isCached: false,
-              cachedAt: nowIso,
-              cacheAgeMinutes: 0,
-              lastUpdated: nowIso,
-              documentationUrl: prov.documentationUrl,
-              readings,
-            },
-          };
-          adapterCache.set(cacheKey, entry);
-          return entry;
+          let json = (await res.json()) as EmberResponse;
+          let rows = json.data ?? [];
+          if (rows.length === 0) {
+            const fallbackUrl = `${prov.endpoint}?${entityParam}&api_key=${encodeURIComponent(apiKey)}`;
+            const retryRes = await fetchWithRetry(fallbackUrl, { headers: { Accept: 'application/json' } }, 0, 7000);
+            if (retryRes.ok) {
+              res = retryRes;
+              json = (await retryRes.json()) as EmberResponse;
+              rows = json.data ?? [];
+            }
+          }
+          if (rows.length > 0) {
+            const dates = Array.from(new Set(rows.map((r) => r.date).filter((d): d is string => Boolean(d)))).sort();
+            const latestDate = dates[dates.length - 1] || nowIso.slice(0, 7);
+            const latestRows = rows.filter((r) => r.date === latestDate);
+            const totalRow = latestRows.find((r) => r.series?.toLowerCase() === 'total generation');
+            const totalTwh =
+              totalRow?.generation_twh !== null && totalRow?.generation_twh !== undefined
+                ? Number(totalRow.generation_twh)
+                : latestRows
+                    .filter((r) => !r.is_aggregate_series && typeof r.generation_twh === 'number')
+                    .reduce((sum, r) => sum + Number(r.generation_twh || 0), 0);
+            const cleanRow = latestRows.find((r) => {
+              const s = (r.series || '').toLowerCase();
+              return s === 'clean' || s === 'renewables';
+            });
+            const cleanPct =
+              cleanRow?.share_of_generation_pct !== null && cleanRow?.share_of_generation_pct !== undefined
+                ? Number(Number(cleanRow.share_of_generation_pct).toFixed(1))
+                : null;
+            const resolvedEntity = latestRows[0]?.entity || countryName;
+
+            const status: ProviderHealthStatus = 'Live';
+            const readings: NormalizedEnvReading[] = [
+              buildNormalized(prov.name, 'energy', resolvedEntity, 'Monthly Generation', Number(totalTwh.toFixed(2)), 'TWh', latestDate, status),
+              ...(cleanPct !== null
+                ? [buildNormalized(prov.name, 'energy', resolvedEntity, 'Clean Electricity Share', cleanPct, '%', latestDate, status)]
+                : []),
+            ];
+            updateProviderMeta(id, status, nowIso, undefined, null, false, undefined, res.status);
+            const entry: CachedAdapterEntry = {
+              cachedAtMs: Date.now(),
+              extra: {
+                available: true,
+                status,
+                source: prov.name,
+                latestGenerationTwh: Number(totalTwh.toFixed(2)),
+                latestCleanSharePct: cleanPct,
+                period: latestDate,
+                isFallback: false,
+              },
+              report: {
+                id: prov.id,
+                name: prov.name,
+                category: 'energy',
+                endpoint: prov.endpoint,
+                authType: prov.authType,
+                envVarName: 'EMBER_API_KEY',
+                hasKeyConfigured: true,
+                status,
+                httpStatus: res.status,
+                isCached: false,
+                cachedAt: nowIso,
+                cacheAgeMinutes: 0,
+                lastUpdated: nowIso,
+                documentationUrl: prov.documentationUrl,
+                readings,
+              },
+            };
+            adapterCache.set(cacheKey, entry);
+            return entry;
+          } else {
+            httpStatus = res.status;
+            apiErrorMsg = `HTTP ${res.status}: Ember returned 0 records for ${iso3 || countryName}`;
+          }
         } else {
-          apiErrorMsg = `HTTP ${res.status}: ${res.statusText || 'Request failed'}`;
+          const errInfo = await extractHttpError(res);
+          httpStatus = errInfo.httpStatus;
+          apiErrorMsg = errInfo.message;
         }
       } catch (err) {
-        apiErrorMsg = err instanceof Error ? err.message : String(err);
+        apiErrorMsg = formatFetchError(err);
       }
     }
 
     const energy = ctx.energyData ?? (await fetchWorldBankEnergy(ctx.countryCode).catch(() => null));
     if (!energy) {
       const msg = apiErrorMsg ? `Ember Energy error (${apiErrorMsg}) and World Bank fallback both failed` : 'Ember Energy API and World Bank fallback both failed';
-      updateProviderMeta(id, 'Error', nowIso, undefined, msg);
+      updateProviderMeta(id, 'Error', nowIso, undefined, msg, false, undefined, httpStatus);
       return {
         cachedAtMs: Date.now(),
         extra: {
@@ -1508,6 +1856,7 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
           envVarName: 'EMBER_API_KEY',
           hasKeyConfigured: Boolean(apiKey),
           status: 'Error',
+          httpStatus,
           isCached: false,
           lastUpdated: nowIso,
           lastError: msg,
@@ -1524,7 +1873,7 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
       : apiKey
         ? 'Ember Energy API unreachable — using World Bank electricity indicators'
         : 'EMBER_API_KEY not set — using World Bank electricity & renewable indicators';
-    const lastErrText = apiErrorMsg ? `Ember API error: ${apiErrorMsg}` : (apiKey ? 'Ember API unavailable' : 'EMBER_API_KEY not configured');
+    const lastErrText = apiErrorMsg ? apiErrorMsg : (apiKey ? 'Ember API unavailable' : 'EMBER_API_KEY not configured');
 
     const readings: NormalizedEnvReading[] = [
       buildNormalized(
@@ -1539,7 +1888,7 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
         { viaSource: 'World Bank' }
       ),
     ];
-    updateProviderMeta(id, status, nowIso, fallbackDesc, lastErrText, false, fallbackProv);
+    updateProviderMeta(id, status, nowIso, fallbackDesc, lastErrText, false, fallbackProv, httpStatus);
     const entry: CachedAdapterEntry = {
       cachedAtMs: Date.now(),
       extra: {
@@ -1560,6 +1909,7 @@ async function runSingleAdapter(id: string, ctx: AdapterContext): Promise<Cached
         envVarName: 'EMBER_API_KEY',
         hasKeyConfigured: Boolean(apiKey),
         status,
+        httpStatus,
         fallbackProvider: fallbackProv,
         fallbackDescription: fallbackDesc,
         lastError: lastErrText,

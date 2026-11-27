@@ -1,12 +1,12 @@
 {
-  "projectId": "perfect-deck-mk6n5",
-  "appId": "1:377970033373:web:66943dafc3254c3c34d134",
-  "apiKey": "AIzaSyBWTNAA-zLN_-ZCuwQLXymbfKR6_sNyfsc",
-  "authDomain": "perfect-deck-mk6n5.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-21a13ba1-d265-4196-8eec-db76b773a385",
-  "storageBucket": "perfect-deck-mk6n5.firebasestorage.app",
-  "messagingSenderId": "377970033373",
+  "projectId": "infra-coral-s03js",
+  "appId": "1:1036909594662:web:b341c0eb938ea0ed513ee7",
+  "apiKey": "AIzaSyAiSuQXlWeDQVSp8ivtCDkx5f5zjt6kOu4",
+  "authDomain": "infra-coral-s03js.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-hack-71e6d15d-eb8f-4a68-a88e-9316e67910a8",
+  "storageBucket": "infra-coral-s03js.firebasestorage.app",
+  "messagingSenderId": "1036909594662",
   "measurementId": "",
-  "oAuthClientId": "377970033373-9s2op4jjcql3jr6k17ibmmtfarldqgb9.apps.googleusercontent.com",
+  "oAuthClientId": "1036909594662-hvdo517llbjas9hvu0le7ch6ggb9no4t.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

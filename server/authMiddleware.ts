@@ -45,7 +45,7 @@ export interface VerifiedFirebaseUser {
   role: 'USER' | 'ADMIN' | 'SUPER_ADMIN';
 }
 
-const BOOTSTRAPPED_SUPER_ADMINS = new Set(['kuku42615@gmail.com']);
+const BOOTSTRAPPED_SUPER_ADMINS = new Set(['arjit6350@gmail.com']);
 const runtimeAdminRoles = new Map<string, 'ADMIN' | 'SUPER_ADMIN'>();
 
 export function setRuntimeAdminRole(email: string, role: 'USER' | 'ADMIN' | 'SUPER_ADMIN') {

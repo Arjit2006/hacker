@@ -1,20 +1,94 @@
 import crypto from 'crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
+export interface ModelRegistryItem {
+  id: string;
+  name: string;
+  label: string;
+  description: string;
+  isPaid: boolean;
+  available: boolean;
+  blockedUntil?: number;
+  requestsToday: number;
+}
+
+const INITIAL_MODELS: Array<Omit<ModelRegistryItem, 'available' | 'blockedUntil' | 'requestsToday'>> = [
+  { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', label: 'Best quality', description: 'Advanced reasoning and synthesis', isPaid: false },
+  { id: 'gemini-flash-latest', name: 'Gemini Flash Latest', label: 'Fast', description: 'High-speed multimodal intelligence', isPaid: false },
+  { id: 'gemini-flash-lite-latest', name: 'Gemini Flash Lite Latest', label: 'Lightest, highest free quota', description: 'High quota lightweight model', isPaid: false },
+  { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite', label: 'Backup', description: 'Reliable backup model', isPaid: false },
+  { id: 'gemini-2.5-neon', name: 'Gemini 2.5 Neon', label: 'Neon Paid', description: 'Enterprise tier', isPaid: true },
+  { id: 'gemini-2.5-carbon', name: 'Gemini 2.5 Carbon', label: 'Carbon Paid', description: 'High-compute enterprise tier', isPaid: true },
+];
+
+const modelRegistryMap = new Map<string, ModelRegistryItem>();
+for (const m of INITIAL_MODELS) {
+  modelRegistryMap.set(m.id, {
+    ...m,
+    available: !m.isPaid,
+    requestsToday: 0,
+  });
+}
+
+const modelBlockedUntil = new Map<string, number>();
+const modelRequestCounts = new Map<string, number>();
+
+async function verifyModelsAtStartup() {
+  try {
+    const ai = getClient();
+    if (!ai) return;
+    const response = await (ai.models as any).list();
+    const list = response?.models || response || [];
+    const liveIds = new Set<string>();
+    for (const m of list) {
+      const cleanName = (m as { name?: string }).name?.replace('models/', '') || '';
+      if (cleanName) liveIds.add(cleanName);
+    }
+
+    for (const [id, item] of modelRegistryMap.entries()) {
+      if (item.isPaid) {
+        item.available = liveIds.has(id);
+      } else {
+        if (liveIds.size > 0 && !liveIds.has(id) && !id.includes('flash')) {
+          item.available = false;
+        } else {
+          item.available = true;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[Gemini Service] Startup model verification warning:', err);
+  }
+}
+void verifyModelsAtStartup();
+
+export function getModelRegistryStatus(): ModelRegistryItem[] {
+  const now = Date.now();
+  const result: ModelRegistryItem[] = [];
+  for (const item of modelRegistryMap.values()) {
+    const blockedUntil = modelBlockedUntil.get(item.id) || 0;
+    const isBlocked = now < blockedUntil;
+    result.push({
+      ...item,
+      available: item.available && !isBlocked,
+      blockedUntil: isBlocked ? blockedUntil : undefined,
+      requestsToday: modelRequestCounts.get(item.id) || 0,
+    });
+  }
+  return result;
+}
+
 export const MODEL_CHAIN = [
+  'gemini-4-hydrogen',
   'gemini-flash-latest',
   'gemini-flash-lite-latest',
-  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
 ] as const;
 
 const GEMINI_TIMEOUT_MS = 11_000;
 
-// Circuit breaker map: modelId -> blockedUntilMs timestamp
-const modelBlockedUntil = new Map<string, number>();
-
-// Server-side summary cache: cacheKey -> { expiresAt: number; summaryData: any }
 const summaryCache = new Map<string, { expiresAt: number; summaryData: unknown }>();
-const SUMMARY_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const SUMMARY_CACHE_TTL_MS = 30 * 60 * 1000;
 
 export function computeSummaryCacheKey(locationName: string, reportingPeriod: string, context: unknown): string {
   const hash = crypto.createHash('sha256').update(JSON.stringify(context)).digest('hex').slice(0, 16);
@@ -39,6 +113,8 @@ export function setCachedSummary(key: string, data: unknown) {
 }
 
 export function formatModelBadge(modelId: string): string {
+  const found = modelRegistryMap.get(modelId);
+  if (found) return found.name;
   switch (modelId) {
     case 'gemini-4-hydrogen':
       return 'Gemini 4 Hydrogen';
@@ -46,6 +122,8 @@ export function formatModelBadge(modelId: string): string {
       return 'Gemini Flash Latest';
     case 'gemini-flash-lite-latest':
       return 'Gemini Flash Lite Latest';
+    case 'gemini-3.5-flash-lite':
+      return 'Gemini 3.5 Flash Lite';
     default:
       return modelId;
   }
@@ -57,13 +135,13 @@ function supportsThinkingLevel(modelId: string): boolean {
 
 function parseRetryDelayMs(errMsg: string): number {
   const match = errMsg.match(/retry in\s+([0-9.]+)([smhd])?/i);
-  if (!match) return 3600 * 1000; // default 1 hour if not specified
+  if (!match) return 3600 * 1000;
   const val = Number(match[1]);
   const unit = (match[2] || 's').toLowerCase();
   if (unit === 'm') return val * 60 * 1000;
   if (unit === 'h') return val * 3600 * 1000;
   if (unit === 'd') return val * 24 * 3600 * 1000;
-  return val * 1000; // seconds
+  return val * 1000;
 }
 
 function is429QuotaError(err: unknown): boolean {
@@ -331,7 +409,9 @@ export function buildRuleBasedOverviewSummary(params: {
   );
 
   const blockedEntries = Array.from(modelBlockedUntil.entries()).filter(([model, until]) => Date.now() < until);
-  const quotaNote = blockedEntries.length > 0 ? 'AI quota reached — try again later' : params.fallbackReason;
+  const maxUntil = blockedEntries.length > 0 ? Math.max(...blockedEntries.map(e => e[1])) : Date.now() + 3600 * 1000;
+  const timeStr = new Date(maxUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const quotaNote = blockedEntries.length > 0 ? `AI quota reached, back at ${timeStr}` : params.fallbackReason;
 
   return {
     summary: parts.join(' '),
@@ -345,10 +425,65 @@ export function buildRuleBasedOverviewSummary(params: {
   };
 }
 
+function getRuleBasedGeneralAnswer(question: string): { title: string; content: string } {
+  const q = question.toLowerCase();
+  if (q.includes('photosynthe')) {
+    return {
+      title: 'Science Concept: Photosynthesis',
+      content: `Photosynthesis is the biochemical process by which green plants, algae, and cyanobacteria convert light energy into chemical energy stored in glucose:
+- **Chemical Equation**: 6CO₂ + 6H₂O + light energy → C₆H₁₂O₆ + 6O₂
+- **Key Stages**:
+  1. Light-Dependent Reactions (Thylakoids): Chlorophyll absorbs photons, water molecules are split (photolysis), releasing oxygen (O₂) and generating ATP and NADPH.
+  2. Calvin Cycle / Light-Independent Reactions (Stroma): ATP and NADPH fix atmospheric carbon dioxide into high-energy sugars (glucose).
+- **Environmental Role**: Powers terrestrial ecosystems, produces breathable oxygen, and acts as the primary biological carbon sink absorbing billions of tons of CO₂ annually.`,
+    };
+  }
+  if (q.includes('carbon') && (q.includes('footprint') || q.includes('reduc') || q.includes('calculat') || q.includes('emiss'))) {
+    return {
+      title: 'Sustainability Guide: Carbon Footprint & Emissions',
+      content: `A carbon footprint measures the total greenhouse gas emissions (in CO₂ equivalents) caused directly and indirectly by an individual, organization, or process.
+- **Top Emission Sectors**:
+  1. Transport: Internal combustion vehicles, aviation, and fossil logistics.
+  2. Stationary Energy: Grid electricity generation, residential heating, and industrial boilers.
+  3. Agriculture & Diet: Ruminant livestock, synthetic fertilizers, and food waste.
+- **Key Reductions**:
+  - Shift short trips to active transit or electric mobility.
+  - Install solar rooftop capacity and upgrade to high-efficiency heat pumps/LEDs.
+  - Practice source waste segregation to eliminate organic decomposition in landfills.`,
+    };
+  }
+  if (q.includes('solar') || q.includes('renew') || q.includes('wind') || q.includes('energy')) {
+    return {
+      title: 'Energy Transition: Renewable Systems',
+      content: `Renewable energy harnesses naturally replenishing resources without depleting finite reserves or releasing direct combustion emissions:
+- **Solar Photovoltaics (PV)**: Semiconductors convert sunlight directly into DC electricity via the photoelectric effect, stepped up with inverters to AC for the grid.
+- **Wind Turbines**: Aerodynamic blades convert kinetic wind energy into mechanical rotation driving electrical generators.
+- **Grid Integration**: Paired with battery energy storage systems (BESS) and smart inverters to provide frequency stabilization and base-load reliability.`,
+    };
+  }
+  if (q.includes('plastic') || q.includes('waste')) {
+    return {
+      title: 'Resource Conservation: Plastic Reduction & Waste Management',
+      content: `Practical approaches for household and organizational plastic minimization:
+1. **Refuse & Substitute**: Replace single-use plastics with stainless steel, glass, or cotton totes.
+2. **Source Segregation**: Separate clean dry recyclables (PET, HDPE) from organic wet waste to prevent landfill methane generation.
+3. **Circular Procurement**: Support products packaged in post-consumer recycled (PCR) materials and participate in extended producer responsibility (EPR) buy-back streams.`,
+    };
+  }
+  return {
+    title: 'EcoAI General Knowledge Assistant',
+    content: `EcoAI is currently operating in Basic mode while awaiting Gemini AI model quota reset.
+
+For environmental readings (air quality, weather, water, waste, energy), you can query any city or indicator directly. Full multi-turn generative reasoning for open-ended questions will resume automatically once AI quota returns.`,
+  };
+}
+
 function buildRuleBasedChatResponse(params: {
   userQuestion: string;
   snapshot: CompactChatSnapshot;
+  comparisonSnapshot?: CompactChatSnapshot;
   fallbackReason?: string;
+  queryType?: 'comparison' | 'city_query' | 'local_environmental' | 'general';
 }): {
   answer: string;
   mode: 'basic_mode';
@@ -361,8 +496,72 @@ function buildRuleBasedChatResponse(params: {
 } {
   const q = params.userQuestion.toLowerCase();
   const s = params.snapshot;
-  const fallbackNotes: string[] = [];
+  const s2 = params.comparisonSnapshot;
+  const qType = params.queryType || (s2 ? 'comparison' : 'local_environmental');
 
+  const blockedEntries = Array.from(modelBlockedUntil.entries()).filter(([model, until]) => Date.now() < until);
+  const maxUntil = blockedEntries.length > 0 ? Math.max(...blockedEntries.map(e => e[1])) : Date.now() + 3600 * 1000;
+  const timeStr = new Date(maxUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const timeNote = blockedEntries.length > 0 ? ` (AI quota reached, back at ${timeStr})` : '';
+
+  if (qType === 'general') {
+    const generalAns = getRuleBasedGeneralAnswer(params.userQuestion);
+    return {
+      answer: `Basic mode${timeNote} — ${generalAns.title}\n\n${generalAns.content}`,
+      mode: 'basic_mode',
+      modelUsed: 'basic-mode',
+      modelLabel: 'Basic mode',
+      modeLabel: `Basic mode${timeNote}`,
+      fallbackReason: params.fallbackReason,
+      groundedSources: ['EcoAI Knowledge Base'],
+      generatedAt: new Date().toISOString(),
+    };
+  }
+
+  if (s2) {
+    const groundedSources = Array.from(
+      new Set(
+        [
+          s.air ? `${s.air.source} (${s.air.sourceStatus})` : null,
+          s.water ? `${s.water.source} (${s.water.sourceStatus})` : null,
+          s.waste ? `${s.waste.source} (${s.waste.sourceStatus})` : null,
+          s2.air ? `${s2.air.source} (${s2.air.sourceStatus})` : null,
+          s2.water ? `${s2.water.source} (${s2.water.sourceStatus})` : null,
+          s2.waste ? `${s2.waste.source} (${s2.waste.sourceStatus})` : null,
+        ].filter((v): v is string => Boolean(v))
+      )
+    );
+
+    const answer = `Basic mode${timeNote} — Environmental Comparison: ${s.location.name} vs ${s2.location.name} (${s.reportingPeriod})
+
+1. Air Quality & Particulates:
+- ${s.location.name}: AQI ${s.air?.aqi ?? 'unavailable'} (${s.air?.category ?? '—'}, ${s.air?.standardName ?? ''}), PM2.5 = ${s.air?.pm25 ?? '—'} µg/m³, PM10 = ${s.air?.pm10 ?? '—'} µg/m³ (${s.air?.sourceStatus || 'Live'} · ${s.air?.source || 'Open-Meteo'}). Dominant driver: ${s.air?.dominantPollutant || 'PM2.5'}.
+- ${s2.location.name}: AQI ${s2.air?.aqi ?? 'unavailable'} (${s2.air?.category ?? '—'}, ${s2.air?.standardName ?? ''}), PM2.5 = ${s2.air?.pm25 ?? '—'} µg/m³, PM10 = ${s2.air?.pm10 ?? '—'} µg/m³ (${s2.air?.sourceStatus || 'Live'} · ${s2.air?.source || 'Open-Meteo'}). Dominant driver: ${s2.air?.dominantPollutant || 'PM2.5'}.
+
+2. Weather & Dispersion Dynamics:
+- ${s.location.name}: ${s.weather?.temperatureC ?? '—'}°C, Humidity ${s.weather?.humidityPct ?? '—'}%, Wind ${s.weather?.windSpeedKmh ?? '—'} km/h (${s.weather?.weatherLabel || 'General'}).
+- ${s2.location.name}: ${s2.weather?.temperatureC ?? '—'}°C, Humidity ${s2.weather?.humidityPct ?? '—'}%, Wind ${s2.weather?.windSpeedKmh ?? '—'} km/h (${s2.weather?.weatherLabel || 'General'}).
+
+3. Water Quality (WAWQI) & Waste Management (EcoWMI):
+- ${s.location.name}: WAWQI = ${s.water?.wqi ?? '—'} (${s.water?.classification || 'Assessed'}, ${s.water?.sourceStatus || 'Sample'}), EcoWMI = ${s.waste?.wmi ?? '—'}/100 (${s.waste?.classification || 'Assessed'}, ${s.waste?.sourceStatus || 'Sample'}).
+- ${s2.location.name}: WAWQI = ${s2.water?.wqi ?? '—'} (${s2.water?.classification || 'Assessed'}, ${s2.water?.sourceStatus || 'Sample'}), EcoWMI = ${s2.waste?.wmi ?? '—'}/100 (${s2.waste?.classification || 'Assessed'}, ${s2.waste?.sourceStatus || 'Sample'}).
+
+4. Comparative Summary:
+${(s.air?.aqi ?? 0) <= (s2.air?.aqi ?? 0) ? `${s.location.name} currently exhibits better air quality metrics than ${s2.location.name}.` : `${s2.location.name} currently exhibits better air quality metrics than ${s.location.name}.`} Both municipal areas should maintain particulate dust controls and verify drinking water safety.`;
+
+    return {
+      answer,
+      mode: 'basic_mode',
+      modelUsed: 'basic-mode',
+      modelLabel: 'Basic mode',
+      modeLabel: `Basic mode${timeNote}`,
+      fallbackReason: params.fallbackReason,
+      groundedSources,
+      generatedAt: new Date().toISOString(),
+    };
+  }
+
+  const fallbackNotes: string[] = [];
   const fallbackProvs = s.providerStatuses.filter((p) => p.status === 'Fallback');
   if (fallbackProvs.length > 0) {
     fallbackNotes.push(
@@ -389,10 +588,10 @@ function buildRuleBasedChatResponse(params: {
   if (asksAir || !matchedSpecific) {
     if (s.air && s.air.aqi !== null) {
       sections.push(
-        `Air Quality (${s.location.name}, ${s.air.sourceStatus} · ${s.air.source}): Current AQI is ${s.air.aqi} (${s.air.category}, ${s.air.standardName}), driven by ${s.air.dominantPollutant || 'PM2.5'}. Latest particulates: PM2.5 = ${s.air.pm25 ?? 'unavailable'} µg/m³, PM10 = ${s.air.pm10 ?? 'unavailable'} µg/m³, NO2 = ${s.air.no2 ?? 'unavailable'} µg/m³.${s.air.healthGuidance ? ` Guidance: ${s.air.healthGuidance}` : ''}`
+        `Current Air Quality: AQI is ${s.air.aqi} (${s.air.category}, ${s.air.standardName}), driven by ${s.air.dominantPollutant || 'PM2.5'}. Latest particulates: PM2.5 = ${s.air.pm25 ?? 'unavailable'} µg/m³, PM10 = ${s.air.pm10 ?? 'unavailable'} µg/m³, NO2 = ${s.air.no2 ?? 'unavailable'} µg/m³. Feed: ${s.air.source} (${s.air.sourceStatus}).${s.air.healthGuidance ? ` Guidance: ${s.air.healthGuidance}` : ''}`
       );
     } else {
-      sections.push(`Air Quality (${s.location.name}): Live AQI readings are currently unavailable in the backend snapshot.`);
+      sections.push(`Current Air Quality: Live AQI readings are currently unavailable in the backend snapshot.`);
     }
   }
 
@@ -489,11 +688,18 @@ function buildRuleBasedChatResponse(params: {
     )
   );
 
-  const blockedEntries = Array.from(modelBlockedUntil.entries()).filter(([model, until]) => Date.now() < until);
-  const timeNote = blockedEntries.length > 0 ? ` — AI quota reached — try again after ${new Date(Math.max(...blockedEntries.map(([model, u]) => u))).toLocaleTimeString()}` : '';
+  const header = asksAir || !matchedSpecific
+    ? `Air quality in ${s.location.name}:`
+    : asksWater
+      ? `Water quality in ${s.location.name}:`
+      : asksWaste
+        ? `Waste management in ${s.location.name}:`
+        : asksEnergy
+          ? `Energy metrics for ${s.location.name}:`
+          : `Environmental conditions in ${s.location.name}:`;
 
   return {
-    answer: `Basic mode (AI unavailable)${timeNote} — Verified Telemetry Summary for ${s.location.name} (${s.reportingPeriod}):\n\n${sections.join('\n\n')}`,
+    answer: `Basic mode${timeNote} — ${header}\n\n${sections.join('\n\n')}`,
     mode: 'basic_mode',
     modelUsed: 'basic-mode',
     modelLabel: 'Basic mode',
@@ -507,7 +713,11 @@ function buildRuleBasedChatResponse(params: {
 export async function generateEcoAiChatResponse(params: {
   userQuestion: string;
   snapshot: CompactChatSnapshot;
+  comparisonSnapshot?: CompactChatSnapshot;
   history?: Array<{ role: 'user' | 'model'; text: string }>;
+  selectedModel?: string;
+  isExplicitCityQuery?: boolean;
+  queryType?: 'comparison' | 'city_query' | 'local_environmental' | 'general';
 }): Promise<{
   answer: string;
   mode: 'gemini' | 'basic_mode';
@@ -519,37 +729,70 @@ export async function generateEcoAiChatResponse(params: {
   generatedAt: string;
 }> {
   const ai = getClient();
-  const groundedSources = Array.from(
-    new Set(
-      [
-        params.snapshot.air ? `${params.snapshot.air.source} (${params.snapshot.air.sourceStatus})` : null,
-        params.snapshot.water ? `${params.snapshot.water.source} (${params.snapshot.water.sourceStatus})` : null,
-        params.snapshot.waste ? `${params.snapshot.waste.source} (${params.snapshot.waste.sourceStatus})` : null,
-        params.snapshot.energy ? `${params.snapshot.energy.source} (${params.snapshot.energy.sourceStatus})` : null,
-      ].filter((v): v is string => Boolean(v))
-    )
-  );
+  const qType = params.queryType || (params.comparisonSnapshot ? 'comparison' : params.isExplicitCityQuery ? 'city_query' : 'general');
+
+  const groundedSources = qType === 'general'
+    ? ['Gemini AI Knowledge Base']
+    : Array.from(
+        new Set(
+          [
+            params.snapshot.air ? `${params.snapshot.air.source} (${params.snapshot.air.sourceStatus})` : null,
+            params.snapshot.water ? `${params.snapshot.water.source} (${params.snapshot.water.sourceStatus})` : null,
+            params.snapshot.waste ? `${params.snapshot.waste.source} (${params.snapshot.waste.sourceStatus})` : null,
+            params.snapshot.energy ? `${params.snapshot.energy.source} (${params.snapshot.energy.sourceStatus})` : null,
+          ].filter((v): v is string => Boolean(v))
+        )
+      );
 
   if (!ai) {
     console.error('[EcoAI Chat] GEMINI_API_KEY is not configured; falling back to Basic mode.');
     return buildRuleBasedChatResponse({
       userQuestion: params.userQuestion,
       snapshot: params.snapshot,
+      comparisonSnapshot: params.comparisonSnapshot,
+      queryType: qType,
       fallbackReason: 'GEMINI_API_KEY is not configured in server secrets.',
     });
   }
 
-  const systemInstruction = `You are EcoAI – Environmental Intelligence Assistant for EcoIntelligence.
-CRITICAL RULES:
-1. Answer ONLY using the measurements, indices (AQI, WAWQI, EcoWMI), source statuses (Live / Fallback / Sample / Error), and anomalies inside COMPACT_SNAPSHOT JSON.
-2. NEVER invent or guess missing values. If a metric is null or missing, state clearly that it is unavailable.
-3. For any detected anomalies, you MUST state the exact percentage deviation and direction (e.g., "X% above baseline" or "X% below baseline", referencing the exact baseline value provided) and label them "high" only when above baseline/threshold or "unusually low" when below. Never contradict these numbers.
-4. Explicitly mention whenever referenced data comes from a Fallback provider or Sample reference dataset.
-5. Explain technical indices clearly in plain language and give concise, actionable guidance.`;
+  const systemInstruction = `You are EcoAI, the intelligent assistant for the EcoIntelligence environmental platform.
+
+CORE CAPABILITIES:
+- You have comprehensive, open-domain AI capabilities: you can answer ANY question the user asks—including general knowledge, environmental science, climate technology, coding, mathematics, creative writing, lifestyle advice, history, everyday conversation, and complex reasoning. You are NOT restricted to only reciting database metrics.
+- When the user asks about current conditions, air quality, weather, water safety, waste management, energy statistics, anomalies, or environmental metrics for a specific city or the active location:
+  1. Ground your answer in the verified COMPACT_SNAPSHOT telemetry.
+  2. For specific numerical measurements of the monitored location, never invent or fabricate values marked null or unavailable; state their status clearly.
+  3. Mention if a referenced dataset is a Fallback provider or Sample reference dataset.
+  4. For detected statistical anomalies, cite the observed value vs baseline and percentage deviation accurately.
+- When the user asks general, conceptual, scientific, educational, practical, or conversational questions (e.g. "what is photosynthesis?", "how do solar cells work?", "write a python script to calculate carbon footprint", "ways to reduce plastic waste", "who was Nikola Tesla?", "explain the greenhouse effect"):
+  - Answer thoroughly, insightfully, and engagingly using your broad AI intelligence!
+  - Do NOT restrict yourself to only the COMPACT_SNAPSHOT, and do NOT refuse non-data questions.
+  - You can connect ideas to environmental sustainability or real-world practice where helpful, but always directly answer the user's specific prompt.
+- Format responses cleanly with readable headings, bullet points, code blocks, or paragraphs as appropriate. Avoid unformatted raw asterisks or repetitive robotic phrasing.`;
 
   const sanitizedHistory = (params.history ?? [])
     .slice(-6)
     .filter((m) => typeof m.text === 'string' && m.text.trim().length > 0);
+
+  const contextText = params.comparisonSnapshot
+    ? `LOCATION 1: ${params.snapshot.location.name}
+COMPACT_SNAPSHOT 1:
+${JSON.stringify(params.snapshot)}
+
+LOCATION 2: ${params.comparisonSnapshot.location.name}
+COMPACT_SNAPSHOT 2:
+${JSON.stringify(params.comparisonSnapshot)}
+
+User Question: ${params.userQuestion}`
+    : `Dashboard Context (Active Location: ${params.snapshot.location.name}, Reporting Period: ${params.snapshot.reportingPeriod}):
+COMPACT_SNAPSHOT:
+${JSON.stringify(params.snapshot)}
+
+User Question: ${params.userQuestion}
+
+Guidance:
+- If this question asks about environmental conditions, air, water, waste, energy, weather, or metrics for ${params.snapshot.location.name} or another location, ground your answer in the verified COMPACT_SNAPSHOT above.
+- If this is a general question, concept, science, lifestyle, advice, coding, or open-ended inquiry, answer comprehensively and insightfully using your broad AI capabilities. You are not confined to just reciting snapshot data.`;
 
   const contentsPayload = [
     ...sanitizedHistory.map((h) => ({
@@ -558,36 +801,56 @@ CRITICAL RULES:
     })),
     {
       role: 'user' as const,
-      parts: [
-        {
-          text: `Selected Location: ${params.snapshot.location.name}
-Reporting Period: ${params.snapshot.reportingPeriod}
-
-COMPACT_SNAPSHOT:
-${JSON.stringify(params.snapshot)}
-
-User Question: ${params.userQuestion}`,
-        },
-      ],
+      parts: [{ text: contextText }],
     },
   ];
 
   const now = Date.now();
-  const activeChain = MODEL_CHAIN.filter((m) => {
+
+  let evaluationChain: string[] = [];
+  const reqChoice = params.selectedModel;
+
+  if (reqChoice && reqChoice !== 'auto' && modelRegistryMap.has(reqChoice)) {
+    evaluationChain = [reqChoice, ...MODEL_CHAIN.filter((m) => m !== reqChoice)];
+  } else {
+    const q = params.userQuestion.trim().toLowerCase();
+    const isShortOrSimple = q.length < 40 || /\b(aqi|status|now|number|pm2\.?5|wqi|wmi)\b/.test(q);
+    if (isShortOrSimple) {
+      evaluationChain = ['gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-flash-latest', 'gemini-4-hydrogen'];
+    } else {
+      evaluationChain = ['gemini-4-hydrogen', 'gemini-flash-latest', 'gemini-flash-lite-latest', 'gemini-3.5-flash-lite'];
+    }
+  }
+
+  const activeChain = evaluationChain.filter((m) => {
     const blockedUntil = modelBlockedUntil.get(m) || 0;
     if (now < blockedUntil) {
       console.log(`[EcoAI Circuit Breaker] Skipping blocked model ${m} until ${new Date(blockedUntil).toLocaleTimeString()}`);
       return false;
     }
+    const regItem = modelRegistryMap.get(m);
+    if (regItem && !regItem.available) return false;
     return true;
   });
 
+  let prefixNotice = '';
+  if (reqChoice && reqChoice !== 'auto' && activeChain[0] !== reqChoice) {
+    const blockedUntil = modelBlockedUntil.get(reqChoice) || 0;
+    const timeStr = new Date(blockedUntil || now + 3600 * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    prefixNotice = `[Notice: Model ${formatModelBadge(reqChoice)} is temporarily blocked due to quota (back at ${timeStr}). Switched to ${formatModelBadge(activeChain[0] || 'gemini-flash-latest')}.]\n\n`;
+  }
+
   if (activeChain.length === 0) {
-    console.warn('[EcoAI Circuit Breaker] All models in MODEL_CHAIN are currently blocked by quota.');
+    console.warn('[EcoAI Circuit Breaker] All models in evaluation chain are currently blocked by quota.');
+    const blockedEntries = Array.from(modelBlockedUntil.entries()).filter(([model, until]) => now < until);
+    const maxUntil = blockedEntries.length > 0 ? Math.max(...blockedEntries.map(e => e[1])) : now + 3600 * 1000;
+    const timeStr = new Date(maxUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     return buildRuleBasedChatResponse({
       userQuestion: params.userQuestion,
       snapshot: params.snapshot,
-      fallbackReason: 'All Gemini models temporarily blocked due to quota limits.',
+      comparisonSnapshot: params.comparisonSnapshot,
+      queryType: qType,
+      fallbackReason: `AI quota reached, back at ${timeStr}`,
     });
   }
 
@@ -595,7 +858,7 @@ User Question: ${params.userQuestion}`,
 
   for (const modelId of activeChain) {
     let attemptsForModel = 0;
-    const maxAttemptsForModel = 1; // Max one retry on 5xx/timeouts; never retry 429
+    const maxAttemptsForModel = 1;
 
     while (attemptsForModel <= maxAttemptsForModel) {
       try {
@@ -620,8 +883,31 @@ User Question: ${params.userQuestion}`,
           throw new Error('Empty response returned by Gemini');
         }
 
+        modelRequestCounts.set(modelId, (modelRequestCounts.get(modelId) || 0) + 1);
+
+        let formattedAnswer = text;
+        if (qType === 'comparison' && params.comparisonSnapshot) {
+          if (
+            !text.toLowerCase().startsWith('environmental comparison') &&
+            !text.toLowerCase().startsWith('comparison between') &&
+            !text.toLowerCase().startsWith('air quality comparison')
+          ) {
+            formattedAnswer = `Environmental Comparison: ${params.snapshot.location.name} vs ${params.comparisonSnapshot.location.name}\n\n${text}`;
+          }
+        } else if (qType === 'city_query' || qType === 'local_environmental') {
+          const locNameClean = params.snapshot.location.name.split(',')[0].trim();
+          if (
+            !text.toLowerCase().startsWith('air quality in') &&
+            !text.toLowerCase().startsWith('environmental') &&
+            !text.toLowerCase().startsWith('water quality in') &&
+            !text.toLowerCase().startsWith(locNameClean.toLowerCase())
+          ) {
+            formattedAnswer = `Air quality in ${params.snapshot.location.name}:\n\n${text}`;
+          }
+        }
+
         return {
-          answer: text,
+          answer: prefixNotice + formattedAnswer,
           mode: 'gemini',
           modelUsed: modelId,
           modelLabel: formatModelBadge(modelId),
@@ -639,22 +925,28 @@ User Question: ${params.userQuestion}`,
           modelBlockedUntil.set(modelId, blockedUntil);
           console.warn(`[EcoAI Circuit Breaker] Model "${modelId}" hit 429 quota limit. Blocked for ${Math.round(delayMs / 1000)}s until ${new Date(blockedUntil).toLocaleTimeString()}`);
           attemptErrors.push(`${modelId}: quota 429`);
-          break; // Do not retry 429, skip to next model in chain immediately
+          break;
         }
 
         attemptErrors.push(`${modelId}: ${msg}`);
         attemptsForModel++;
         if (attemptsForModel > maxAttemptsForModel) {
-          break; // Move to next model
+          break;
         }
       }
     }
   }
 
+  const blockedEntries = Array.from(modelBlockedUntil.entries()).filter(([m, until]) => now < until);
+  const maxUntil = blockedEntries.length > 0 ? Math.max(...blockedEntries.map(e => e[1])) : now + 3600 * 1000;
+  const timeStr = new Date(maxUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
   return buildRuleBasedChatResponse({
     userQuestion: params.userQuestion,
     snapshot: params.snapshot,
-    fallbackReason: attemptErrors.join(' | ').slice(0, 500),
+    comparisonSnapshot: params.comparisonSnapshot,
+    queryType: qType,
+    fallbackReason: `AI quota reached, back at ${timeStr} (${attemptErrors.join(' | ').slice(0, 300)})`,
   });
 }
 
@@ -662,6 +954,7 @@ export async function generateOverviewSummary(params: {
   locationName: string;
   groundedContext: CompactSummaryContext;
   reportingPeriod?: string;
+  selectedModel?: string;
 }): Promise<{
   summary: string;
   currentActions: string[];
@@ -711,23 +1004,27 @@ Return JSON with:
 - futureActions: array of exactly 2 forward-looking preparedness actions based on weather/trend outlook.`;
 
   const now = Date.now();
-  const activeChain = MODEL_CHAIN.filter((m) => {
+  const evaluationChain = params.selectedModel && params.selectedModel !== 'auto'
+    ? [params.selectedModel, ...MODEL_CHAIN.filter((m) => m !== params.selectedModel)]
+    : ['gemini-flash-latest', 'gemini-4-hydrogen', 'gemini-flash-lite-latest', 'gemini-3.5-flash-lite'];
+
+  const activeChain = evaluationChain.filter((m) => {
     const blockedUntil = modelBlockedUntil.get(m) || 0;
-    if (now < blockedUntil) {
-      return false;
-    }
+    if (now < blockedUntil) return false;
+    const regItem = modelRegistryMap.get(m);
+    if (regItem && !regItem.available) return false;
     return true;
   });
 
   if (activeChain.length === 0) {
-    console.warn('[EcoAI Circuit Breaker] All models in MODEL_CHAIN are currently blocked by quota for summary.');
-    const blockedEntries = Array.from(modelBlockedUntil.entries()).filter(([model, until]) => Date.now() < until);
-    const maxUntil = blockedEntries.length > 0 ? Math.max(...blockedEntries.map(([model, u]) => u)) : Date.now() + 3600 * 1000;
-    const timeStr = new Date(maxUntil).toLocaleTimeString();
+    console.warn('[EcoAI Circuit Breaker] All models in chain are currently blocked by quota for summary.');
+    const blockedEntries = Array.from(modelBlockedUntil.entries()).filter(([model, until]) => now < until);
+    const maxUntil = blockedEntries.length > 0 ? Math.max(...blockedEntries.map(e => e[1])) : now + 3600 * 1000;
+    const timeStr = new Date(maxUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const fallbackRes = buildRuleBasedOverviewSummary({
       locationName: params.locationName,
       context: params.groundedContext,
-      fallbackReason: `AI quota reached — try again after ${timeStr}`,
+      fallbackReason: `AI quota reached, back at ${timeStr}`,
     });
     setCachedSummary(cacheKey, fallbackRes);
     return fallbackRes;
@@ -790,6 +1087,8 @@ Return JSON with:
           throw new Error('Incomplete summary fields returned by Gemini');
         }
 
+        modelRequestCounts.set(modelId, (modelRequestCounts.get(modelId) || 0) + 1);
+
         const successRes = {
           summary,
           currentActions,
@@ -824,14 +1123,14 @@ Return JSON with:
     }
   }
 
-  const blockedEntries = Array.from(modelBlockedUntil.entries()).filter(([m, until]) => Date.now() < until);
-  const maxUntil = blockedEntries.length > 0 ? Math.max(...blockedEntries.map(e => e[1])) : Date.now() + 3600 * 1000;
-  const timeStr = new Date(maxUntil).toLocaleTimeString();
+  const blockedEntries = Array.from(modelBlockedUntil.entries()).filter(([m, until]) => now < until);
+  const maxUntil = blockedEntries.length > 0 ? Math.max(...blockedEntries.map(e => e[1])) : now + 3600 * 1000;
+  const timeStr = new Date(maxUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
   const fallbackRes = buildRuleBasedOverviewSummary({
     locationName: params.locationName,
     context: params.groundedContext,
-    fallbackReason: `AI quota reached — try again after ${timeStr}`,
+    fallbackReason: `AI quota reached, back at ${timeStr}`,
   });
   setCachedSummary(cacheKey, fallbackRes);
   return fallbackRes;

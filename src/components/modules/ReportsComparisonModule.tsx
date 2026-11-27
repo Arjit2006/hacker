@@ -614,7 +614,7 @@ export const ReportsComparisonModule: React.FC<ReportsComparisonModuleProps> = (
       doc.save(pdfFilename);
       showToast({ type: 'success', title: 'PDF Downloaded', message: `Saved formatted report as ${pdfFilename}` });
 
-      if (auth.currentUser?.emailVerified) {
+      if (db && auth?.currentUser?.emailVerified) {
         try {
           await addDoc(collection(db, 'reports'), {
             userId: auth.currentUser.uid,

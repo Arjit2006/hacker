@@ -46,6 +46,7 @@ import { WaterQualityModule } from './modules/WaterQualityModule';
 
 interface UserDashboardProps {
   isAdmin: boolean;
+  isGuest?: boolean;
   onNavigate: (view: AppView) => void;
   onSignOut: () => void;
 }
@@ -62,7 +63,7 @@ const DEFAULT_LOCATION: GeoLocation = {
   population: 16787941,
 };
 
-export const UserDashboard: React.FC<UserDashboardProps> = ({ isAdmin, onNavigate, onSignOut }) => {
+export const UserDashboard: React.FC<UserDashboardProps> = ({ isAdmin, isGuest = false, onNavigate, onSignOut }) => {
   const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -87,7 +88,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ isAdmin, onNavigat
   const [readAlertIds, setReadAlertIds] = useState<Set<string>>(new Set());
   const { showToast } = useToast();
 
-  const user = auth.currentUser;
+  const user = auth?.currentUser ?? null;
 
   const syncLocationToFirebaseAndServer = useCallback(
     async (loc: GeoLocation, makePrimary = true) => {
@@ -99,7 +100,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ isAdmin, onNavigat
         setPendingSyncCount(q.length);
       }
 
-      if (user.emailVerified) {
+      if (user.emailVerified && db) {
         const primaryDocId = `primary_${user.uid}`;
         const docRef = doc(db, 'savedLocations', primaryDocId);
         const now = new Date().toISOString();
@@ -255,7 +256,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ isAdmin, onNavigat
 
   // Listen to user's savedLocations & notifications in Firestore (reads from IndexedDB cache when offline!)
   useEffect(() => {
-    if (!user) return;
+    if (!user || !db) return;
     const locQ = query(collection(db, 'savedLocations'), where('userId', '==', user.uid));
     const unsubLoc = onSnapshot(
       locQ,
@@ -362,7 +363,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ isAdmin, onNavigat
   };
 
   const handleSaveCurrentLocation = async () => {
-    if (!user?.emailVerified) return;
+    if (!user?.emailVerified || !db) return;
     if (savedLocations.some((l) => l.name === selectedLocation.name)) {
       await syncLocationToFirebaseAndServer(selectedLocation, true);
       showToast({ type: 'success', title: 'Location Synced', message: `Synced "${selectedLocation.city || selectedLocation.name}" to your saved locations.` });
@@ -389,6 +390,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ isAdmin, onNavigat
   };
 
   const handleRemoveSavedLocation = async (locId: string) => {
+    if (!db) return;
     try {
       await deleteDoc(doc(db, 'savedLocations', locId));
     } catch (err) {
@@ -404,7 +406,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ isAdmin, onNavigat
 
   const handleMarkAlertRead = async (alertId: string) => {
     setReadAlertIds((prev) => new Set(prev).add(alertId));
-    if (user?.emailVerified) {
+    if (user?.emailVerified && db) {
       try {
         await updateDoc(doc(db, 'notifications', alertId), { isRead: true }).catch(() => {});
       } catch {
@@ -491,7 +493,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ isAdmin, onNavigat
           </button>
         )}
         <div className="px-2 py-1 text-xs text-slate-600 truncate">
-          {user?.displayName || user?.email || 'Authenticated User'}
+          {user?.displayName || user?.email || (isGuest ? 'Guest Mode (Demo)' : 'Authenticated User')}
         </div>
         <button
           type="button"
@@ -499,7 +501,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ isAdmin, onNavigat
           className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-lg"
         >
           <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>Sign Out</span>
+          <span>{isGuest && !user ? 'Exit Guest / Sign In' : 'Sign Out'}</span>
         </button>
       </div>
     </div>
@@ -745,7 +747,13 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ isAdmin, onNavigat
               onDatasetUploaded={() => void fetchOverview(selectedLocation, pastDays)}
             />
           )}
-          {activeTab === 'chatbot' && <EcoAiChatbotModule location={selectedLocation} overview={overview} />}
+          {activeTab === 'chatbot' && (
+            <EcoAiChatbotModule
+              location={selectedLocation}
+              overview={overview}
+              onSelectLocation={setSelectedLocation}
+            />
+          )}
           {activeTab === 'reports' && (
             <ReportsComparisonModule
               mode="reports"

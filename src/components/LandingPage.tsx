@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ArrowRight, CheckCircle2, Database, Globe2, ShieldCheck, Wind, Droplets, Recycle, Zap } from 'lucide-react';
 import { AppView } from '../types/env';
 import { PWAInstallButton } from './PWAStatusUI';
+import { formatProviderFailureTooltip } from './StatusBadge';
 
 interface ProviderStatus {
   id: string;
@@ -10,6 +11,8 @@ interface ProviderStatus {
   status: string;
   fallbackProvider?: string;
   fallbackDescription?: string;
+  lastError?: string | null;
+  httpStatus?: number | null;
   isSampleData?: boolean;
   isCached?: boolean;
   cacheAgeMinutes?: number;
@@ -286,7 +289,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onNavigate, isAuthenti
             </button>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="bg-white border border-slate-200 rounded-xl">
             {/* Mobile Stacked Cards */}
             <div className="md:hidden divide-y divide-slate-100">
               {providers.length === 0 ? (
@@ -296,8 +299,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onNavigate, isAuthenti
                   const lvl = providerStatusLevel(p.status);
                   const badgeLabel =
                     p.status === 'Fallback' && p.fallbackProvider ? `Fallback: ${p.fallbackProvider}` : p.status;
+                  const failureTooltip = formatProviderFailureTooltip(p);
                   return (
-                    <div key={p.id} className="p-4 space-y-2">
+                    <div key={p.id} title={failureTooltip} className="p-4 space-y-2">
                       <div className="flex flex-col gap-1.5">
                         <div>
                           <div className="font-semibold text-sm text-slate-900">{p.name}</div>
@@ -305,7 +309,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onNavigate, isAuthenti
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span
-                            className={`text-xs font-semibold px-2 py-1 rounded-md border whitespace-nowrap ${
+                            title={failureTooltip}
+                            className={`relative group text-xs font-semibold px-2 py-1 rounded-md border whitespace-nowrap ${
+                              failureTooltip ? 'cursor-help ' : ''
+                            }${
                               lvl === 'good'
                                 ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
                                 : lvl === 'moderate'
@@ -316,6 +323,14 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onNavigate, isAuthenti
                             }`}
                           >
                             {badgeLabel}
+                            {failureTooltip && (
+                              <span
+                                role="tooltip"
+                                className="pointer-events-none hidden group-hover:block absolute left-0 top-full mt-1.5 z-30 w-72 max-w-[80vw] rounded-lg bg-slate-900 px-3 py-2 text-[11px] font-normal leading-relaxed text-white shadow-lg whitespace-normal break-words"
+                              >
+                                {failureTooltip}
+                              </span>
+                            )}
                           </span>
                           {p.isCached && (
                             <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[11px] font-mono-tabular whitespace-nowrap">
@@ -364,12 +379,14 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onNavigate, isAuthenti
                       </td>
                     </tr>
                   ) : (
-                    providers.map((p) => {
+                    providers.map((p, idx) => {
                       const lvl = providerStatusLevel(p.status);
                       const badgeLabel =
                         p.status === 'Fallback' && p.fallbackProvider ? `Fallback: ${p.fallbackProvider}` : p.status;
+                      const failureTooltip = formatProviderFailureTooltip(p);
+                      const openUpward = idx >= 2;
                       return (
-                        <tr key={p.id} className="hover:bg-slate-50/70">
+                        <tr key={p.id} title={failureTooltip} className="hover:bg-slate-50/70">
                           <td className="py-3 px-4 font-medium text-slate-900">
                             <div>{p.name}</div>
                           </td>
@@ -378,7 +395,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onNavigate, isAuthenti
                             <div className="space-y-1">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span
-                                  className={`inline-block text-xs font-semibold px-2 py-0.5 rounded border whitespace-nowrap ${
+                                  title={failureTooltip}
+                                  className={`relative group inline-block text-xs font-semibold px-2 py-0.5 rounded border whitespace-nowrap ${
+                                    failureTooltip ? 'cursor-help ' : ''
+                                  }${
                                     lvl === 'good'
                                       ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
                                       : lvl === 'moderate'
@@ -389,6 +409,16 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onNavigate, isAuthenti
                                   }`}
                                 >
                                   {badgeLabel}
+                                  {failureTooltip && (
+                                    <span
+                                      role="tooltip"
+                                      className={`pointer-events-none hidden group-hover:block absolute left-0 ${
+                                        openUpward ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+                                      } z-30 w-72 max-w-[80vw] rounded-lg bg-slate-900 px-3 py-2 text-[11px] font-normal leading-relaxed text-white shadow-lg whitespace-normal break-words`}
+                                    >
+                                      {failureTooltip}
+                                    </span>
+                                  )}
                                 </span>
                                 {p.isCached && (
                                   <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[11px] font-mono-tabular whitespace-nowrap">

@@ -16,8 +16,10 @@ import {
   CompactSummaryContext,
   generateEcoAiChatResponse,
   generateOverviewSummary,
+  getModelRegistryStatus,
   SnapshotSourceStatus,
 } from './server/geminiService';
+import { extractCityIntent, resolveLocationWithOpenMeteo } from './server/cityResolver';
 import {
   fetchOpenMeteoAirQuality,
   fetchOpenMeteoWeather,
@@ -27,6 +29,7 @@ import {
   getSampleWasteDataset,
   getSampleWaterDataset,
   getSyncLogs,
+  logProviderEnvStatus,
   registerCustomProvider,
   reverseGeocode,
   searchLocations,
@@ -601,6 +604,16 @@ async function startServer() {
     }
   });
 
+  // EcoAI Models Registry & Status Endpoint
+  app.get('/api/ai/models', rateLimit(60, 60_000), (_req, res) => {
+    try {
+      const models = getModelRegistryStatus();
+      res.json({ models });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to retrieve AI models status' });
+    }
+  });
+
   // EcoAI Grounded Chatbot (Server-side Gemini API + Rule-based Basic Mode fallback)
   app.post('/api/ai/chat', rateLimit(25, 60_000), async (req, res) => {
     const start = Date.now();
@@ -622,6 +635,7 @@ async function startServer() {
         longitude: z.number().min(-180).max(180),
       }),
       reportingPeriod: z.string().max(80).default('Last 7 days'),
+      selectedModel: z.string().max(80).optional(),
       wqiSnapshot: z.unknown().optional(),
       wmiSnapshot: z.unknown().optional(),
       history: z.array(z.object({ role: z.enum(['user', 'model']), text: z.string().max(4000) })).optional(),
@@ -633,14 +647,24 @@ async function startServer() {
       return;
     }
 
-    const { location, question, reportingPeriod, history, wqiSnapshot, wmiSnapshot } = parsed.data;
+    const { location, question, reportingPeriod, history, wqiSnapshot, wmiSnapshot, selectedModel } = parsed.data;
     const pastDays = reportingPeriod.includes('24') ? 1 : reportingPeriod.includes('30') ? 30 : 7;
 
-    try {
+    const toSnapStatus = (status?: string): SnapshotSourceStatus => {
+      if (status === 'Sample data') return 'Sample';
+      if (status === 'Fallback') return 'Fallback';
+      if (status === 'Error') return 'Error';
+      return 'Live';
+    };
+
+    const buildSnapshotForTarget = async (
+      targetLoc: { name: string; countryCode: string; latitude: number; longitude: number; city?: string; state?: string },
+      includeUploadedOverrides: boolean
+    ): Promise<CompactChatSnapshot> => {
       const [aq, wx, energy] = await Promise.allSettled([
-        fetchOpenMeteoAirQuality(location.latitude, location.longitude, pastDays),
-        fetchOpenMeteoWeather(location.latitude, location.longitude),
-        fetchWorldBankEnergy(location.countryCode),
+        fetchOpenMeteoAirQuality(targetLoc.latitude, targetLoc.longitude, pastDays),
+        fetchOpenMeteoWeather(targetLoc.latitude, targetLoc.longitude),
+        fetchWorldBankEnergy(targetLoc.countryCode),
       ]);
 
       const airData = aq.status === 'fulfilled' ? aq.value : null;
@@ -648,25 +672,18 @@ async function startServer() {
       const energyData = energy.status === 'fulfilled' ? energy.value : null;
 
       const { dataSources } = await getAllDataSourcesSnapshot({
-        lat: location.latitude,
-        lon: location.longitude,
-        countryCode: location.countryCode,
-        locationName: location.name,
+        lat: targetLoc.latitude,
+        lon: targetLoc.longitude,
+        countryCode: targetLoc.countryCode,
+        locationName: targetLoc.name,
         airData,
         weatherData,
         energyData,
       });
 
-      const toSnapStatus = (status?: string): SnapshotSourceStatus => {
-        if (status === 'Sample data') return 'Sample';
-        if (status === 'Fallback') return 'Fallback';
-        if (status === 'Error') return 'Error';
-        return 'Live';
-      };
-
       const aqi = airData
         ? calculateJurisdictionAqi({
-            countryCode: location.countryCode,
+            countryCode: targetLoc.countryCode,
             readings: airData.current,
             source: airData.source,
             station: airData.station,
@@ -684,32 +701,29 @@ async function startServer() {
         unit: 'µg/m³',
         series: pm25Series,
         zThreshold: systemConfig.anomalyZThreshold,
-        highThreshold: location.countryCode === 'IN' ? 90 : 55.4,
+        highThreshold: targetLoc.countryCode === 'IN' ? 90 : 55.4,
       });
 
-      const locKey = normalizeLocationKey(location.name);
+      const locKey = normalizeLocationKey(targetLoc.name);
       const uploadedWater = uploadedRecords.filter((r) => r.locationKey === locKey && r.category === 'water').slice(-1)[0];
       const uploadedWaste = uploadedRecords.filter((r) => r.locationKey === locKey && r.category === 'waste').slice(-1)[0];
 
-      const wqiSnap = wqiSnapshot as
-        | {
-            wqi?: number | null;
-            classification?: string;
-            waterUse?: string;
-            standardName?: string;
-            deteriorationDrivers?: string[];
-            dataOrigin?: string;
-          }
-        | undefined;
-      const wmiSnap = wmiSnapshot as
-        | {
-            wmi?: number | null;
-            classification?: string;
-            weakestComponent?: string | null;
-            methodologyVersion?: string;
-            dataOrigin?: string;
-          }
-        | undefined;
+      const wqiSnap = includeUploadedOverrides ? (wqiSnapshot as {
+        wqi?: number | null;
+        classification?: string;
+        waterUse?: string;
+        standardName?: string;
+        deteriorationDrivers?: string[];
+        dataOrigin?: string;
+      } | undefined) : undefined;
+
+      const wmiSnap = includeUploadedOverrides ? (wmiSnapshot as {
+        wmi?: number | null;
+        classification?: string;
+        weakestComponent?: string | null;
+        methodologyVersion?: string;
+        dataOrigin?: string;
+      } | undefined) : undefined;
 
       let waterSummary: CompactChatSnapshot['water'] = null;
       if (wqiSnap && typeof wqiSnap.wqi === 'number') {
@@ -746,7 +760,7 @@ async function startServer() {
           deteriorationDrivers: computedWqi.deteriorationDrivers.slice(0, 3),
         };
       } else {
-        const sampleWater = getSampleWaterDataset(location.name, location.countryCode);
+        const sampleWater = getSampleWaterDataset(targetLoc.name, targetLoc.countryCode);
         const sampleWqi = calculateWawqi({
           waterUse: 'surface',
           inputs: sampleWater.inputs,
@@ -796,7 +810,7 @@ async function startServer() {
           sourceStatus: 'Live',
         };
       } else {
-        const sampleWaste = getSampleWasteDataset(location.name, location.countryCode);
+        const sampleWaste = getSampleWasteDataset(targetLoc.name, targetLoc.countryCode);
         const sampleWmi = calculateEcoWmi(
           sampleWaste.inputs,
           systemConfig.wmiWeights,
@@ -816,9 +830,14 @@ async function startServer() {
       const wxProvider = dataSources.find((d) => d.id === 'open-meteo-weather');
       const emberProvider = dataSources.find((d) => d.id === 'ember-energy');
 
-      const snapshot: CompactChatSnapshot = {
-        location,
-        reportingPeriod,
+      return {
+        location: {
+          name: targetLoc.name,
+          countryCode: targetLoc.countryCode,
+          latitude: targetLoc.latitude,
+          longitude: targetLoc.longitude,
+        },
+        reportingPeriod: pastDays === 1 ? 'Last 24 hours' : pastDays === 30 ? 'Last 30 days' : 'Last 7 days',
         air: aqi
           ? {
               aqi: aqi.aqi,
@@ -872,17 +891,140 @@ async function startServer() {
           ...(d.fallbackProvider ? { fallbackProvider: d.fallbackProvider } : {}),
         })),
       };
+    };
+
+    try {
+      const cityIntent = extractCityIntent(question);
+
+      let snapshot: CompactChatSnapshot;
+      let comparisonSnapshot: CompactChatSnapshot | undefined;
+      let resolvedLocations: Array<{
+        name: string;
+        city?: string;
+        state?: string;
+        country?: string;
+        countryCode: string;
+        latitude: number;
+        longitude: number;
+      }> = [
+        {
+          name: location.name,
+          city: location.name.split(',')[0].trim(),
+          country: location.countryCode === 'IN' ? 'India' : 'Unknown',
+          countryCode: location.countryCode,
+          latitude: location.latitude,
+          longitude: location.longitude,
+        },
+      ];
+
+      let isExplicitCityQuery = false;
+      let finalQueryType: 'comparison' | 'city_query' | 'local_environmental' | 'general' = cityIntent.queryType || 'general';
+
+      if (cityIntent.type === 'compare') {
+        const [res1, res2] = await Promise.all([
+          resolveLocationWithOpenMeteo(cityIntent.places[0]),
+          resolveLocationWithOpenMeteo(cityIntent.places[1]),
+        ]);
+
+        if (res1.status === 'not_found' && res2.status === 'not_found') {
+          // Conceptual comparison (e.g., "compare solar and wind energy", "difference between climate and weather")
+          snapshot = await buildSnapshotForTarget(location, true);
+          finalQueryType = 'general';
+        } else if (res1.status === 'not_found' || res2.status === 'not_found') {
+          const missing = res1.status === 'not_found' ? res1 : res2;
+          const suggestions = (missing.suggestions || []).join(', ');
+          const reply = `Could not find any location matching "${missing.queryName}". Did you mean: ${suggestions || 'Ambala, Pune, Delhi, Sohna, Gurugram'}? Please check the spelling or specify the district and state.`;
+          res.json({
+            answer: reply,
+            mode: 'basic_mode',
+            modelUsed: 'city-resolver',
+            modelLabel: 'City Resolver',
+            groundedSources: ['Open-Meteo Geocoding'],
+            generatedAt: new Date().toISOString(),
+          });
+          return;
+        } else if (res1.status === 'ambiguous' || res2.status === 'ambiguous') {
+          const amb = res1.status === 'ambiguous' ? res1 : res2;
+          res.json({
+            answer: amb.ambiguousMessage || `One of the locations is ambiguous. Please specify the state or district.`,
+            mode: 'basic_mode',
+            modelUsed: 'city-resolver',
+            modelLabel: 'City Resolver',
+            groundedSources: ['Open-Meteo Geocoding'],
+            generatedAt: new Date().toISOString(),
+          });
+          return;
+        } else {
+          const loc1 = res1.location!;
+          const loc2 = res2.location!;
+          resolvedLocations = [loc1, loc2];
+
+          const [snap1, snap2] = await Promise.all([
+            buildSnapshotForTarget(loc1, false),
+            buildSnapshotForTarget(loc2, false),
+          ]);
+          snapshot = snap1;
+          comparisonSnapshot = snap2;
+          isExplicitCityQuery = true;
+          finalQueryType = 'comparison';
+        }
+      } else if (cityIntent.type === 'single') {
+        const resolved = await resolveLocationWithOpenMeteo(cityIntent.places[0]);
+
+        if (resolved.status === 'not_found') {
+          if (cityIntent.isExplicitPlacePattern) {
+            const suggestions = (resolved.suggestions || []).join(', ');
+            const reply = `Could not find any location matching "${resolved.queryName}". Did you mean: ${suggestions || 'Ambala, Pune, Delhi, Sohna, Gurugram'}? Please check the spelling or specify the district and state.`;
+            res.json({
+              answer: reply,
+              mode: 'basic_mode',
+              modelUsed: 'city-resolver',
+              modelLabel: 'City Resolver',
+              groundedSources: ['Open-Meteo Geocoding'],
+              generatedAt: new Date().toISOString(),
+            });
+            return;
+          }
+          // Conversational text without explicit place pattern
+          snapshot = await buildSnapshotForTarget(location, true);
+          finalQueryType = cityIntent.queryType || 'general';
+        } else if (resolved.status === 'ambiguous') {
+          res.json({
+            answer: resolved.ambiguousMessage || `Multiple places match "${resolved.queryName}". Please specify the state or district.`,
+            mode: 'basic_mode',
+            modelUsed: 'city-resolver',
+            modelLabel: 'City Resolver',
+            groundedSources: ['Open-Meteo Geocoding'],
+            generatedAt: new Date().toISOString(),
+          });
+          return;
+        } else {
+          const resolvedLoc = resolved.location!;
+          resolvedLocations = [resolvedLoc];
+          snapshot = await buildSnapshotForTarget(resolvedLoc, resolvedLoc.name === location.name);
+          isExplicitCityQuery = true;
+          finalQueryType = 'city_query';
+        }
+      } else {
+        // type === 'none' -> use currently selected location!
+        snapshot = await buildSnapshotForTarget(location, true);
+        finalQueryType = cityIntent.queryType || 'local_environmental';
+      }
 
       const result = await generateEcoAiChatResponse({
         userQuestion: question,
         snapshot,
+        comparisonSnapshot,
         history,
+        selectedModel,
+        isExplicitCityQuery,
+        queryType: finalQueryType,
       });
 
       aiLogs.unshift({
         id: `ai-${Date.now()}`,
         userEmail: req.user?.email || 'chatbot-user',
-        locationName: location.name,
+        locationName: snapshot.location.name,
         promptPreview: question.slice(0, 120),
         status: 'success',
         latencyMs: Date.now() - start,
@@ -890,7 +1032,10 @@ async function startServer() {
       });
       if (aiLogs.length > 50) aiLogs.length = 50;
 
-      res.json(result);
+      res.json({
+        ...result,
+        ...(isExplicitCityQuery ? { resolvedLocations } : {}),
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'AI assistant request failed';
       aiLogs.unshift({
@@ -910,9 +1055,10 @@ async function startServer() {
   // EcoAI Overview Summary & Recommendations (Always returns compact AI or rule-based fallback cleanly)
   app.post('/api/ai/summary', rateLimit(30, 60_000), async (req, res) => {
     const start = Date.now();
-    const { locationName, groundedContext } = (req.body || {}) as {
+    const { locationName, groundedContext, selectedModel } = (req.body || {}) as {
       locationName?: string;
       groundedContext?: CompactSummaryContext;
+      selectedModel?: string;
     };
     if (!locationName || !groundedContext) {
       res.status(400).json({ error: 'locationName and groundedContext are required.' });
@@ -920,7 +1066,7 @@ async function startServer() {
     }
 
     try {
-      const result = await generateOverviewSummary({ locationName, groundedContext });
+      const result = await generateOverviewSummary({ locationName, groundedContext, selectedModel });
       aiLogs.unshift({
         id: `ai-sum-${Date.now()}`,
         userEmail: req.user?.email || 'dashboard-user',
@@ -986,6 +1132,8 @@ async function startServer() {
           status: s.status,
           fallbackProvider: s.fallbackProvider,
           fallbackDescription: s.fallbackDescription,
+          lastError: s.lastError ?? null,
+          httpStatus: s.httpStatus ?? null,
           isSampleData: s.isSampleData,
           isCached: s.isCached,
           cachedAt: s.cachedAt,
@@ -1003,6 +1151,8 @@ async function startServer() {
           status: p.healthStatus,
           fallbackProvider: p.fallbackProvider,
           fallbackDescription: p.fallbackDescription,
+          lastError: p.lastError ?? null,
+          httpStatus: p.httpStatus ?? null,
           isSampleData: p.isSampleData,
           lastSyncAt: p.lastSyncAt,
           documentationUrl: p.documentationUrl,
@@ -1226,6 +1376,7 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`EcoIntelligence server running on http://0.0.0.0:${PORT}`);
+    logProviderEnvStatus();
     startBackgroundScheduler();
   });
 }
